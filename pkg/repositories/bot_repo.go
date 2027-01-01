@@ -47,7 +47,13 @@ func (r *JetBotRepository) GetTokensByUserID(ctx context.Context, userID int64) 
 		WHERE(table.Bots.UserID.EQ(postgres.Int64(userID))).
 		ORDER_BY(table.Bots.Token.ASC())
 
-	var rows []struct{ Token string }
+	// Jet qrm maps columns by "<structType>.<field>" (e.g. "bots.token"); an
+	// anonymous struct has no type name, so the field must carry an explicit
+	// alias tag, otherwise every row maps to zero fields and the slice stays
+	// empty.
+	var rows []struct {
+		Token string `alias:"bots.token"`
+	}
 	if err := r.db.query(ctx, stmt, &rows); err != nil {
 		return nil, err
 	}
