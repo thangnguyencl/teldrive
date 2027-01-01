@@ -267,6 +267,10 @@ Trên giao diện: đăng nhập → mở My Drive (thấy danh sách tệp) →
 
 - **Cài đặt → Sao lưu → "Xuất gói sao lưu (.tar.gz)"**: tải gói gồm `manifest.json`, `metadata.json`,
   `CONFIG_README.txt`. Gói không chứa mật khẩu hay khóa bí mật.
+- Lưu ý phiên bản `pg_dump`: client phải cùng hoặc mới hơn bản chính của PostgreSQL server (ví dụ server 17 cần
+  `postgresql17-client`); image đã cài `postgresql17-client` trên `alpine:3.22`. Nếu server khác bản chính, đổi
+  gói client trong Dockerfile tương ứng. Khi lệch phiên bản, export sẽ báo lỗi 500 kèm thông báo
+  `pg_dump: error: aborting because of server version mismatch`.
 - Ô **"Kèm dump cơ sở dữ liệu PostgreSQL (postgres.dump)"** (mặc định tắt): thêm file dump SQL đầy đủ do `pg_dump` tạo.
   **Lưu ý dung lượng**: dump chứa toàn bộ bảng (users, files kèm parts, channels, uploads, bots, kv, file_shares,
   events, scan_tasks...); với DB hiện tại ~200 tệp/1 kênh gói metadata ~20 KB còn gói kèm dump có thể lên hàng trăm KB
