@@ -2268,6 +2268,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: X-Restore-DB
+          in: header
+          required: false
+          description: When "1"/"true" and the bundle contains postgres.dump, replay the SQL dump into the current database before applying metadata
+          schema:
+            type: string
       responses:
         '200':
           description: The request has succeeded.
@@ -2677,6 +2683,10 @@ components:
         include_secrets:
           type: boolean
           default: false
+        include_db_dump:
+          type: boolean
+          default: false
+          description: Also append a plain SQL pg_dump of the teldrive database as postgres.dump
     BackupImportReport:
       type: object
       required:
@@ -2713,6 +2723,10 @@ components:
           items:
             type: integer
             format: int64
+        db_restored:
+          type: boolean
+        db_message:
+          type: string
     BackupPreview:
       type: object
       required:
@@ -2757,6 +2771,11 @@ components:
             $ref: '#/components/schemas/ChannelAccess'
         has_telegram_session:
           type: boolean
+        has_db_dump:
+          type: boolean
+        db_dump_size_bytes:
+          type: integer
+          format: int64
         warnings:
           type: array
           items:

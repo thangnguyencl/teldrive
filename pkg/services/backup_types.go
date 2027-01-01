@@ -54,6 +54,8 @@ type BundleMetadata struct {
 	FolderCount int    `json:"folder_count"`
 	FileCount   int    `json:"file_count"`
 	TotalSize   int64  `json:"total_size"`
+	// HasDBDump reports that the archive also contains a postgres.dump member.
+	HasDBDump bool `json:"has_db_dump,omitempty"`
 }
 
 // BundleChannel is channel information collected during export.
@@ -72,11 +74,16 @@ type BackupImportReport struct {
 	SourceUserID    int64    `json:"source_user_id,omitempty"`
 	Warnings        []string `json:"warnings,omitempty"`
 	MissingChannels []int64  `json:"missing_channels,omitempty"`
+	// DBRestored reports whether a postgres.dump member was restored.
+	DBRestored bool   `json:"db_restored,omitempty"`
+	DBMessage  string `json:"db_message,omitempty"`
 }
 
 // BackupPreview describes what a restore would do before the user confirms.
 type BackupPreview struct {
 	Manifest           BundleManifest  `json:"manifest"`
+	HasDBDump          bool            `json:"has_db_dump"`
+	DBDumpSizeBytes    int64           `json:"db_dump_size_bytes,omitempty"`
 	Compatible         bool            `json:"compatible"`
 	Message            string          `json:"message,omitempty"`
 	FolderCount        int             `json:"folder_count"`

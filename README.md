@@ -40,15 +40,33 @@ và sửa luồng tải tệp. Mã nguồn:
   - **Xuất gói sao lưu (.tar.gz)** gồm:
     - `manifest.json`: `schema_version`, `exported_at`, `channel_ids`, `app_version`, `includes_secrets`;
     - `metadata.json`: cây thư mục, danh sách tệp, thông tin từng phần (parts/message_id + salt),
-      kênh, tổng số thư mục/tệp/dung lượng (**không** chứa `password_hash`);
-    - `CONFIG_README.txt`: ghi chú các cấu hình cần khớp khi khôi phục sang bản cài mới
-      (mặc định ẩn giá trị nhạy cảm; chỉ điền khi xuất với `include_secrets = true`).
+      kênh, tổng số thư mục/tệp/dung lượng (`has_db_dump` khi có dump) — **không** chứa `password_hash`,
+      không chứa bảng `users`, `bots`, `kv`, `sessions`, `file_shares`, `events`, `uploads`, `scan_tasks`;
+    - `CONFIG_README.txt`: ghi chú nội dung gói, các cấu hình cần khớp khi khôi phục sang bản cài mới
+      (mặc định ẩn giá trị nhạy cảm; chỉ điền khi xuất với `include_secrets = true`);
+    - `postgres.dump` (**tùy chọn**, bật ô "Kèm dump PostgreSQL"): bản dump SQL đầy đủ do `pg_dump`
+      tạo — chứa mọi bảng/cột (kể cả `users.password_hash`, `files.topic_id`, `scan_tasks`,
+      `channels`, `uploads`, `bots`, `kv`, `file_shares`, `events`) và giữ nguyên được chúng khi khôi phục.
   - **Xem trước và khôi phục**: đọc `manifest.json`, kiểm tra tương thích `schema_version`,
     tự động gán lại `user_id` theo quản trị viên đang đăng nhập, nạp thư mục cha trước con
     trong **một giao dịch cơ sở dữ liệu**, và trả về báo cáo số thư mục/tệp cùng danh sách
     `channel_id` cần quyền truy cập trên Telegram.
   - Giao diện hiển thị cảnh báo rõ nếu thiếu quyền truy cập kênh Telegram hoặc thiếu phiên Telegram.
 - Các điểm cuối: `POST /api/backup/export`, `POST /api/backup/preview`, `POST /api/backup/import`.
+  - `export` nhận `{"include_secrets": bool, "include_db_dump": bool}`. Khi `include_db_dump = true`,
+    máy chủ chạy `pg_dump --inserts --no-owner --no-privileges` (có sẵn trong image nhờ `postgresql-client`)
+    và thêm `postgres.dump` vào gói; nếu thiếu `pg_dump` sẽ trả lỗi 500 rõ ràng ("pg_dump binary not available...").
+  - `import` nhận header `X-Restore-DB: 1` để nạp lại `postgres.dump` bằng `psql` (ON_ERROR_STOP=1) trước khi
+    áp metadata; không gửi header thì chỉ metadata được áp dụng.
+  - `preview` trả `has_db_dump`, `db_dump_size_bytes` và cảnh báo để giao diện hiển thị tùy chọn "Khôi phục kèm DB dump".
+
+### 1.6. Ảnh hưởng từ bản fork gốc (tóm tắt)
+
+- Cơ sở dữ liệu gốc của repo `thangnguyencl/teldrive` (fork từ `tgdrive`) có bảng `users`, `files`,
+  `channels`, `uploads`, `bots`, `kv`, `file_shares`, `events`, `sessions`, `api_keys`, `periodic_jobs`;
+  bản cài cũ (image `tuthanika` từng chạy) còn có thêm `scan_tasks` và cột `files.topic_id`/`channels.topic_id`.
+  Gói **metadata** hiện **không** chứa các bảng/cột này (vốn không nằm trong cấu trúc `BundleMetadata`).
+  Gói **có kèm `postgres.dump`** sẽ giữ được toàn bộ các bảng/cột trên và cả `password_hash`.
 
 ### 1.4. Sửa luồng tải / phát tệp (`mediaUrl` và `sharedMediaUrl`)
 
@@ -74,6 +92,16 @@ và sửa luồng tải tệp. Mã nguồn:
 ## 2. Cài đặt và cập nhật
 
 ### 2.1. Dùng Docker image build sẵn từ GitHub Actions / GHCR (khuyến nghị)
+
+Ảnh mới được GitHub Actions build sau mỗi lần push vào nhánh `main` (workflow `build-docker.yml`),
+có tag `latest`, `main`, `sha-<commit>`. Trên VPS chỉ cần pull:
+
+```sh
+cd /root/teldrive
+docker compose pull teldrive
+docker compose up -d --no-deps teldrive
+```
+
 
 Không cần tự biên dịch trên VPS (máy yếu có thể bị OOM khi build Go/Docker). Workflow
 `.github/workflows/build-docker.yml` tự động build image `linux/amd64` mỗi khi `main` thay đổi và đẩy lên
@@ -239,10 +267,22 @@ Trên giao diện: đăng nhập → mở My Drive (thấy danh sách tệp) →
 
 - **Cài đặt → Sao lưu → "Xuất gói sao lưu (.tar.gz)"**: tải gói gồm `manifest.json`, `metadata.json`,
   `CONFIG_README.txt`. Gói không chứa mật khẩu hay khóa bí mật.
+- Ô **"Kèm dump cơ sở dữ liệu PostgreSQL (postgres.dump)"** (mặc định tắt): thêm file dump SQL đầy đủ do `pg_dump` tạo.
+  **Lưu ý dung lượng**: dump chứa toàn bộ bảng (users, files kèm parts, channels, uploads, bots, kv, file_shares,
+  events, scan_tasks...); với DB hiện tại ~200 tệp/1 kênh gói metadata ~20 KB còn gói kèm dump có thể lên hàng trăm KB
+  đến vài MB (và tăng theo số bản ghi `scan_tasks`/`job`). Việc xuất sẽ mất thêm vài giây vì chạy `pg_dump`.
+- Khi tải gói, giao diện đặt `Content-Type: application/octet-stream` và giữ tên `teldrive-backup-YYYYMMDD-HHMMSS.tar.gz`
+  để Chrome Android/trình quản lý file không tự giải nén hay đổi tên thành `.tar`.
 - Gói có thể khôi phục sang bản cài Teldrive khác; khi khôi phục, dữ liệu được gán cho quản trị viên
   đang đăng nhập ở bản cài đích (`user_id` tự động gán lại). Tệp được tham chiếu theo
   `channel_id` + message id trên Telegram, vì vậy **bản cài đích phải có quyền truy cập các kênh
   Telegram được liệt kê** (tài khoản Telegram của quản trị viên đích phải là thành viên có quyền đọc các kênh đó).
+
+**Khôi phục kèm DB dump:** nếu gói có `postgres.dump`, giao diện hiện tùy chọn **"Khôi phục kèm DB dump (ghi đè CSDL hiện tại)"**;
+khi bật, máy chủ nhận header `X-Restore-DB: 1`, chạy `psql --set ON_ERROR_STOP=1 --no-owner --no-privileges --dbname <DB>` với nội dung
+`postgres.dump` (giữ nguyên `password_hash`, `scan_tasks`, `topic_id`), sau đó mới áp metadata. Không bật thì chỉ metadata được nạp.
+Có thể khôi phục thủ công ngoài giao diện: `docker exec -i postgres_db psql -U teldrive -d postgres --set ON_ERROR_STOP=1 < postgres.dump`
+(trích từ gói: `tar -xzf teldrive-backup-....tar.gz postgres.dump`).
 
 **B. Sao lưu toàn bộ cơ sở dữ liệu (khuyến nghị trước mọi thao tác nâng cấp/reset):**
 

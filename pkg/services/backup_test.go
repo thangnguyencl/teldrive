@@ -158,3 +158,49 @@ func TestValidateManifest(t *testing.T) {
 		t.Fatalf("missing schema version should be rejected")
 	}
 }
+
+func TestParseBundleFullWithDBDump(t *testing.T) {
+	manifest := BundleManifest{SchemaVersion: BundleFormatVersion, ExportedAt: time.Now().UTC(), ChannelIDs: []int64{7}}
+	metadata := BundleMetadata{SchemaVersion: 1, Files: []BundleFileEntry{{ID: "x", Name: "x", Type: "file"}}}
+	base := makeTestBundle(t, manifest, metadata)
+	// rebuild with a postgres.dump member appended
+	buf := &bytes.Buffer{}
+	gz := gzip.NewWriter(buf)
+	tw := tar.NewWriter(gz)
+	add := func(name string, data []byte) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(data)), ModTime: time.Now()}); err != nil {
+			t.Fatalf("header: %v", err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	mb, _ := json.Marshal(manifest)
+	md, _ := json.Marshal(metadata)
+	add(bundleManifestName, mb)
+	add(bundleMetadataName, md)
+	add(bundleDBDumpName, []byte("-- pg dump\nSELECT 1;\n"))
+	_ = tw.Close()
+	_ = gz.Close()
+
+	// parseBundle (old API) still works
+	if _, _, err := parseBundle(bytes.NewReader(buf.Bytes())); err != nil {
+		t.Fatalf("parseBundle with dump member: %v", err)
+	}
+	// parseBundleFull exposes the dump and flags metadata.HasDBDump
+	p, err := parseBundleFull(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("parseBundleFull: %v", err)
+	}
+	if len(p.DBDump) == 0 || !p.Metadata.HasDBDump {
+		t.Fatalf("expected db dump bytes and HasDBDump, got len=%d has=%v", len(p.DBDump), p.Metadata.HasDBDump)
+	}
+	// bundle without dump has no DBDump
+	p2, err := parseBundleFull(bytes.NewReader(base))
+	if err != nil {
+		t.Fatalf("parseBundleFull base: %v", err)
+	}
+	if len(p2.DBDump) != 0 || p2.Metadata.HasDBDump {
+		t.Fatalf("expected no db dump for base bundle")
+	}
+}

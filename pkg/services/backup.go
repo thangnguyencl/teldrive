@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"sort"
 	"strings"
 	"time"
@@ -29,35 +30,47 @@ const (
 	bundleManifestName = "manifest.json"
 	bundleMetadataName = "metadata.json"
 	bundleConfigNote   = "CONFIG_README.txt"
+	bundleDBDumpName   = "postgres.dump"
 )
 
 const bundleConfigNoteBody = `Teldrive backup bundle
 =======================
 
-Members of this archive:
-  manifest.json     schema version, export time and channel ids
-  metadata.json     folder tree, file metadata and Telegram part/message ids
-  CONFIG_README.txt this note
+Cấu trúc gói sao lưu (backup .tar.gz):
+  manifest.json      schema_version, exported_at, channel_ids
+  metadata.json      cây thư mục, metadata tệp, parts/message_id trên Telegram,
+                     kênh và tổng dung lượng (KHÔNG chứa password_hash)
+  CONFIG_README.txt  tệp ghi chú này
+  postgres.dump      (tùy chọn) dump SQL đầy đủ của CSDL PostgreSQL (pg_dump)
 
-To restore this bundle on a fresh installation:
-  1. Commands to prepare the target server:
-       - The target must run the same or a newer Teldrive schema.
-       - Log in to the target with the admin account that should own the data.
-       - The Telegram account behind that admin session must be a member (with
-         read/send permission) of every Telegram channel listed in
-         manifest.json -> channel_ids.
-  2. Copy the configuration values listed in config.template.toml below,
-     replacing placeholders with the real values.
-  3. Open Settings -> Backup & Restore in the web UI, upload this file,
-     review the preview and press Import.
+Chế độ xuất:
+  - "Chỉ metadata" (mặc định): chỉ gồm manifest.json, metadata.json,
+    CONFIG_README.txt. Không chứa users/password_hash, bots, kv, sessions,
+    file_shares, events, uploads, scan_tasks hay các bảng/cột khác.
+  - "Đầy đủ gồm DB dump": thêm postgres.dump — file SQL do pg_dump tạo, chứa
+    đầy đủ dữ liệu các bảng (users + password_hash, files + topic_id,
+    channels, uploads, bots, kv, file_shares, events, scan_tasks, ...).
+    Dung lượng gói sẽ lớn hơn đáng kể tùy kích thước CSDL.
 
-Notes:
-  - Passwords and secrets are NOT included in this bundle.
-  - If the bundle was exported without secrets, the encryption key and the
-    uploads encryption setting must be configured manually on the target.
-  - file parts reference Telegram message ids inside the listed channels; if
-    a channel is missing or the session cannot read it, files will restore
-    but downloading will fail until access is granted.
+Khôi phục trên bản cài mới:
+  1. Chuẩn bị máy đích:
+       - Cùng hoặc mới hơn schema_version trong manifest.json.
+       - Đăng nhập bằng tài khoản quản trị được phép sở hữu dữ liệu.
+       - Tài khoản Telegram của phiên đăng nhập phải là thành viên
+         (có quyền đọc/gửi) của mọi kênh trong manifest.json -> channel_ids.
+  2. Chép các giá trị cấu hình bên dưới (thay placeholder) vào config.toml.
+  3. Mở Cài đặt -> Sao lưu, tải gói lên, xem trước rồi bấm Khôi phục.
+       - Nếu gói có postgres.dump: có thể chọn "Khôi phục kèm DB dump"
+         (gửi header X-Restore-DB: 1) để nạp lại toàn bộ CSDL trước, rồi áp
+         metadata lên trên. Không chọn thì chỉ metadata được áp dụng.
+       - Dump được nạp bằng psql (ON_ERROR_STOP=1) vào CSDL hiện tại.
+
+Ghi chú:
+  - Mật khẩu CSDL và secret KHÔNG nằm trong gói metadata; nếu xuất với
+    include_secrets=true chỉ có jwt.secret và tg.uploads.encryption-key.
+  - parts tham chiếu message id trong các kênh đã liệt kê; thiếu quyền kênh
+    thì tệp vẫn khôi phục nhưng tải sẽ lỗi cho đến khi cấp quyền.
+  - postgres.dump có thể khôi phục thủ công: psql "$DATABASE_URL" -f postgres.dump
 `
 
 // bundleConfigTemplate is written to config.template.toml inside the bundle.
@@ -108,6 +121,13 @@ encryption-key = %q
 
 // BackupManifest is the export manifest.
 func (a *apiService) BackupExport(ctx context.Context, includeSecrets bool) ([]byte, error) {
+	return a.BackupExportWithOptions(ctx, includeSecrets, false)
+}
+
+// BackupExportWithOptions builds the .tar.gz bundle. When includeDBDump is
+// true an additional "postgres.dump" member with a plain SQL pg_dump of the
+// configured database is appended (requires the pg_dump binary in PATH).
+func (a *apiService) BackupExportWithOptions(ctx context.Context, includeSecrets, includeDBDump bool) ([]byte, error) {
 	userID := auth.User(ctx)
 	if userID == 0 {
 		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("not authenticated")}
@@ -199,6 +219,16 @@ func (a *apiService) BackupExport(ctx context.Context, includeSecrets bool) ([]b
 		{bundleManifestName, manifestBytes},
 		{bundleMetadataName, metadataBytes},
 		{bundleConfigNote, []byte(bundleConfigNoteBody + "\n" + a.buildConfigTemplate(includeSecrets))},
+	}
+	if includeDBDump {
+		dump, err := a.dumpDatabase(ctx)
+		if err != nil {
+			return nil, &apiError{err: fmt.Errorf("db dump: %w", err)}
+		}
+		members = append(members, struct {
+			name string
+			data []byte
+		}{bundleDBDumpName, dump})
 	}
 	for _, m := range members {
 		hdr := &tar.Header{
@@ -338,61 +368,88 @@ func buildTree(entries []BundleFileEntry) []string {
 	return lines
 }
 
+// parsedBundle holds the decoded members of an uploaded bundle.
+type parsedBundle struct {
+	Manifest *BundleManifest
+	Metadata *BundleMetadata
+	// DBDump is the optional postgres.dump SQL member (nil when absent).
+	DBDump []byte
+}
+
 // parseBundle reads a .tar.gz stream and returns manifest and metadata.
 func parseBundle(r io.Reader) (*BundleManifest, *BundleMetadata, error) {
+	parsed, err := parseBundleFull(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	return parsed.Manifest, parsed.Metadata, nil
+}
+
+// parseBundleFull reads a .tar.gz stream and returns manifest, metadata and
+// the optional postgres.dump member.
+func parseBundleFull(r io.Reader) (*parsedBundle, error) {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
-		return nil, nil, fmt.Errorf("bundle is not a valid .tar.gz: %w", err)
+		return nil, fmt.Errorf("bundle is not a valid .tar.gz: %w", err)
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 
-	var manifestBytes, metadataBytes []byte
+	var manifestBytes, metadataBytes, dumpBytes []byte
+	const maxMemberSize = 256 << 20
+	const maxDumpSize = 1 << 30 // 1 GiB cap for an optional SQL dump
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("read bundle: %w", err)
+			return nil, fmt.Errorf("read bundle: %w", err)
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
 		}
-		// Only read the known members and cap their size to avoid zip bombs.
-		const maxMemberSize = 256 << 20
 		name := strings.TrimPrefix(hdr.Name, "./")
 		switch name {
 		case bundleManifestName:
 			b, err := readLimited(tr, maxMemberSize)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			manifestBytes = b
 		case bundleMetadataName:
 			b, err := readLimited(tr, maxMemberSize)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			metadataBytes = b
+		case bundleDBDumpName:
+			b, err := readLimited(tr, maxDumpSize)
+			if err != nil {
+				return nil, err
+			}
+			dumpBytes = b
 		}
 	}
 	if len(manifestBytes) == 0 {
-		return nil, nil, errors.New("bundle is missing manifest.json")
+		return nil, errors.New("bundle is missing manifest.json")
 	}
 	if len(metadataBytes) == 0 {
-		return nil, nil, errors.New("bundle is missing metadata.json")
+		return nil, errors.New("bundle is missing metadata.json")
 	}
 
 	var manifest BundleManifest
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return nil, nil, fmt.Errorf("invalid manifest.json: %w", err)
+		return nil, fmt.Errorf("invalid manifest.json: %w", err)
 	}
 	var metadata BundleMetadata
 	if err := json.Unmarshal(metadataBytes, &metadata); err != nil {
-		return nil, nil, fmt.Errorf("invalid metadata.json: %w", err)
+		return nil, fmt.Errorf("invalid metadata.json: %w", err)
 	}
-	return &manifest, &metadata, nil
+	if len(dumpBytes) > 0 {
+		metadata.HasDBDump = true
+	}
+	return &parsedBundle{Manifest: &manifest, Metadata: &metadata, DBDump: dumpBytes}, nil
 }
 
 func readLimited(r io.Reader, limit int64) ([]byte, error) {
@@ -413,15 +470,22 @@ func (a *apiService) BackupPreviewFromReader(ctx context.Context, r io.Reader) (
 	if userID == 0 {
 		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("not authenticated")}
 	}
-	manifest, metadata, err := parseBundle(r)
+	parsed, err := parseBundleFull(r)
 	if err != nil {
 		return nil, &apiError{code: http.StatusBadRequest, err: err}
 	}
+	manifest, metadata := parsed.Manifest, parsed.Metadata
 
 	preview := &BackupPreview{
 		Manifest:     *manifest,
 		TargetUserID: userID,
 		ChannelIDs:   manifest.ChannelIDs,
+		HasDBDump:    len(parsed.DBDump) > 0,
+	}
+	if len(parsed.DBDump) > 0 {
+		preview.DBDumpSizeBytes = int64(len(parsed.DBDump))
+		preview.Warnings = append(preview.Warnings,
+			"Gói sao lưu có kèm dump cơ sở dữ liệu (postgres.dump). Khi khôi phục, dump sẽ được nạp lại vào cơ sở dữ liệu hiện tại (ghi đè dữ liệu hiện có) nếu chọn.")
 	}
 	if preview.ChannelIDs == nil {
 		preview.ChannelIDs = []int64{}
@@ -533,10 +597,11 @@ func (a *apiService) BackupRestore(ctx context.Context, r io.Reader) (*BackupImp
 	if userID == 0 {
 		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("not authenticated")}
 	}
-	manifest, metadata, err := parseBundle(r)
+	parsed, err := parseBundleFull(r)
 	if err != nil {
 		return nil, &apiError{code: http.StatusBadRequest, err: err}
 	}
+	manifest, metadata := parsed.Manifest, parsed.Metadata
 	if err := validateManifest(manifest); err != nil {
 		return nil, &apiError{code: http.StatusBadRequest, err: err}
 	}
@@ -554,6 +619,21 @@ func (a *apiService) BackupRestore(ctx context.Context, r io.Reader) (*BackupImp
 	}
 	if report.ChannelIDs == nil {
 		report.ChannelIDs = []int64{}
+	}
+
+	// If the bundle carries a PostgreSQL dump and the caller requested DB
+	// restore, replay it first so users/password_hash/scan_tasks/topic_id and
+	// every other table/column snapshot are kept, then apply metadata on top.
+	if len(parsed.DBDump) > 0 && a.shouldRestoreDBDump(ctx) {
+		msg, dbErr := a.restoreDatabaseDump(ctx, parsed.DBDump)
+		if dbErr != nil {
+			return nil, &apiError{code: http.StatusInternalServerError, err: fmt.Errorf("restore db dump: %w", dbErr)}
+		}
+		report.DBRestored = true
+		report.DBMessage = msg
+	} else if len(parsed.DBDump) > 0 {
+		report.Warnings = append(report.Warnings,
+			"Gói có kèm postgres.dump nhưng không chọn khôi phục DB dump; chỉ dữ liệu metadata được áp dụng.")
 	}
 
 	// Check Telegram access up front (non-fatal) so the report can warn.
@@ -748,4 +828,73 @@ func bundlePartsToJSONB(parts []BundlePart) *dbtypes.JSONB[dbtypes.Parts] {
 	}
 	jb := dbtypes.NewJSONB(converted)
 	return &jb
+}
+
+// dumpDatabase runs pg_dump against the configured data source and returns
+// the plain SQL dump. It is used only when the caller explicitly requested
+// include_db_dump; the regular metadata bundle never runs an external binary.
+func (a *apiService) dumpDatabase(ctx context.Context) ([]byte, error) {
+	if a.cnf == nil || a.cnf.DB.DataSource == "" {
+		return nil, errors.New("database data source is not configured")
+	}
+	pgDump, err := exec.LookPath("pg_dump")
+	if err != nil {
+		return nil, errors.New("pg_dump binary not available in server image")
+	}
+	dumpCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(dumpCtx, pgDump, "--no-owner", "--no-privileges", "--inserts", "--dbname", a.cnf.DB.DataSource)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		return nil, err
+	}
+	if out.Len() == 0 {
+		return nil, errors.New("pg_dump produced empty output")
+	}
+	return out.Bytes(), nil
+}
+
+type restoreDBDumpKey struct{}
+
+// shouldRestoreDBDump reports whether the caller opted in to replaying a
+// postgres.dump member during the import (via X-Restore-DB: 1/true).
+func (a *apiService) shouldRestoreDBDump(ctx context.Context) bool {
+	v, _ := ctx.Value(restoreDBDumpKey{}).(bool)
+	return v
+}
+
+// restoreDatabaseDump replays a plain SQL pg_dump (from the bundle's
+// postgres.dump member) into the configured database using psql. The dump is
+// applied with ON_ERROR_STOP=1; the teldrive schema is preserved, including
+// password_hash, scan_tasks and topic_id columns. A psql binary must exist
+// in the server image (postgresql-client in the alpine runtime image).
+func (a *apiService) restoreDatabaseDump(ctx context.Context, dump []byte) (string, error) {
+	if a.cnf == nil || a.cnf.DB.DataSource == "" {
+		return "", errors.New("database data source is not configured")
+	}
+	psql, err := exec.LookPath("psql")
+	if err != nil {
+		return "", errors.New("psql binary not available in server image")
+	}
+	dumpCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(dumpCtx, psql, "--no-owner", "--no-privileges", "--set", "ON_ERROR_STOP=1", "--dbname", a.cnf.DB.DataSource, "--quiet")
+	cmd.Stdin = bytes.NewReader(dump)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	cmd.Stdout = io.Discard
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg != "" {
+			return "", fmt.Errorf("%w: %s", err, msg)
+		}
+		return "", err
+	}
+	return fmt.Sprintf("Đã nạp postgres.dump (%d bytes) vào cơ sở dữ liệu", len(dump)), nil
 }

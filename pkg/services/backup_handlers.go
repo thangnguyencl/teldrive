@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/tgdrive/teldrive/internal/api"
@@ -12,10 +13,12 @@ import (
 // handleBackupExportRaw writes the .tar.gz bundle to the HTTP response.
 func (s *rawService) BackupExport(ctx context.Context, req api.OptBackupExportRequest, w http.ResponseWriter) error {
 	includeSecrets := false
+	includeDBDump := false
 	if req.IsSet() {
 		includeSecrets = req.Value.IncludeSecrets.Value
+		includeDBDump = req.Value.IncludeDbDump.Value
 	}
-	bundle, err := s.api.BackupExport(ctx, includeSecrets)
+	bundle, err := s.api.BackupExportWithOptions(ctx, includeSecrets, includeDBDump)
 	if err != nil {
 		return err
 	}
@@ -43,7 +46,15 @@ func (a *apiService) BackupPreview(ctx context.Context, req *api.BackupPreviewRe
 }
 
 // BackupImport implements the restore endpoint.
-func (a *apiService) BackupImport(ctx context.Context, req *api.BackupImportReqWithContentType) (*api.BackupImportReport, error) {
+func (a *apiService) BackupImport(ctx context.Context, req *api.BackupImportReqWithContentType, params api.BackupImportParams) (*api.BackupImportReport, error) {
+	restoreDB := false
+	if v, ok := params.XRestoreDB.Get(); ok {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true", "yes", "on":
+			restoreDB = true
+		}
+	}
+	ctx = context.WithValue(ctx, restoreDBDumpKey{}, restoreDB)
 	report, err := a.BackupRestore(ctx, req.Content.Data)
 	if err != nil {
 		return nil, err
@@ -70,6 +81,12 @@ func toAPIBackupReport(r *BackupImportReport) *api.BackupImportReport {
 	}
 	if len(r.MissingChannels) > 0 {
 		out.MissingChannels = r.MissingChannels
+	}
+	if r.DBRestored {
+		out.DbRestored.SetTo(true)
+	}
+	if r.DBMessage != "" {
+		out.DbMessage.SetTo(r.DBMessage)
 	}
 	return out
 }
@@ -107,6 +124,12 @@ func toAPIBackupPreview(p *BackupPreview) *api.BackupPreview {
 	}
 	if p.SourceUserName != "" {
 		out.SourceUserName.SetTo(p.SourceUserName)
+	}
+	if p.HasDBDump {
+		out.HasDbDump.SetTo(true)
+	}
+	if p.DBDumpSizeBytes > 0 {
+		out.DbDumpSizeBytes.SetTo(p.DBDumpSizeBytes)
 	}
 	if len(p.Warnings) > 0 {
 		out.Warnings = p.Warnings
