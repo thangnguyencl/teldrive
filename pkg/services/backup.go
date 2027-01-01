@@ -852,7 +852,10 @@ func (a *apiService) dumpDatabase(ctx context.Context) ([]byte, error) {
 	}
 	dumpCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(dumpCtx, pgDump, "--no-owner", "--no-privileges", "--inserts", "--dbname", a.cnf.DB.DataSource)
+	// --clean --if-exists makes the dump re-runnable on an existing database
+	// (DROP ... IF EXISTS before CREATE), which is what the in-app restore
+	// needs when the target DB is not empty.
+	cmd := exec.CommandContext(dumpCtx, pgDump, "--no-owner", "--no-privileges", "--inserts", "--clean", "--if-exists", "--dbname", a.cnf.DB.DataSource)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
@@ -893,7 +896,9 @@ func (a *apiService) restoreDatabaseDump(ctx context.Context, dump []byte) (stri
 	}
 	dumpCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(dumpCtx, psql, "--no-owner", "--no-privileges", "--set", "ON_ERROR_STOP=1", "--dbname", a.cnf.DB.DataSource, "--quiet")
+	// psql has no --no-owner/--no-privileges flags (those belong to pg_dump /
+	// pg_restore); use ON_ERROR_STOP so a failed statement aborts the restore.
+	cmd := exec.CommandContext(dumpCtx, psql, "--set", "ON_ERROR_STOP=1", "--dbname", a.cnf.DB.DataSource, "--quiet")
 	cmd.Stdin = bytes.NewReader(dump)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
