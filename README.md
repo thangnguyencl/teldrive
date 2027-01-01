@@ -188,8 +188,8 @@ session-time = "30d"               # hoặc "24h"
 encryption-key = "..."             # khóa mã hóa tệp đã tải lên — PHẢI giữ nguyên khi nâng cấp
 
 [tg]
-app-id = 38468988
-app-hash = "1a92c95b7c6034d7fe1c40f81e900f9b"
+app-id = 
+app-hash = ""
 ```
 
 - Có thể đặt qua biến môi trường: `TELDRIVE_JWT_PASSWORD_AUTH=true`, `TELDRIVE_JWT_SECRET=...`,
