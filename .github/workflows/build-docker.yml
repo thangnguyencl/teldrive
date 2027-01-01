@@ -1,0 +1,100 @@
+name: Build Docker image
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: build-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: thangnguyencl/teldrive
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout teldrive
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # teldrive-ui is a public repository, so no extra secret is needed.
+      # If it becomes private, create a secret (e.g. UI_REPO_TOKEN with
+      # contents:read on teldrive-ui) and add `token: ${{ secrets.UI_REPO_TOKEN }}` below.
+      - name: Checkout teldrive-ui
+        uses: actions/checkout@v4
+        with:
+          repository: thangnguyencl/teldrive-ui
+          ref: main
+          path: teldrive-ui
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: teldrive-ui/pnpm-lock.yaml
+
+      - name: Install UI dependencies and build UI
+        working-directory: teldrive-ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Copy UI dist into teldrive/ui/dist
+        run: |
+          rm -rf ui/dist
+          mkdir -p ui/dist
+          cp -a teldrive-ui/dist/. ui/dist/
+          test -f ui/dist/index.html
+          ls -la ui/dist
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=short
+            type=ref,event=branch
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          file: ./Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
