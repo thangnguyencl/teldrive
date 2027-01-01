@@ -117,3 +117,23 @@ func (r *JetSessionRepository) DeleteByUserID(ctx context.Context, userID int64)
 
 	return err
 }
+
+// UpdateTgSessionForUser replaces the Telegram session string on every active
+// session row of the user. Used by the in-app Telegram re-auth flow so that
+// password login and file streaming continue to work with the fresh session.
+func (r *JetSessionRepository) UpdateTgSessionForUser(ctx context.Context, userID int64, tgSession string, sessionDate *int32) error {
+	now := time.Now().UTC()
+	stmt := table.Sessions.UPDATE(table.Sessions.TgSession, table.Sessions.SessionDate, table.Sessions.UpdatedAt)
+	if sessionDate != nil {
+		stmt = stmt.SET(postgres.String(tgSession), postgres.Int32(*sessionDate), postgres.TimestampT(now))
+	} else {
+		stmt = stmt.SET(postgres.String(tgSession), postgres.NULL, postgres.TimestampT(now))
+	}
+	stmt = stmt.WHERE(table.Sessions.UserID.EQ(postgres.Int64(userID)).AND(table.Sessions.RevokedAt.IS_NULL()))
+	return r.db.exec(ctx, stmt)
+}
+
+// UpdateTgSessionForUserTx is the transactional variant of UpdateTgSessionForUser.
+func (r *JetSessionRepository) UpdateTgSessionForUserTx(ctx context.Context, userID int64, tgSession string, sessionDate *int32) error {
+	return r.UpdateTgSessionForUser(ctx, userID, tgSession, sessionDate)
+}

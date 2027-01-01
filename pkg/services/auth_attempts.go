@@ -13,6 +13,7 @@ import (
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram/auth/qrlogin"
 	"github.com/tgdrive/teldrive/internal/api"
+	"github.com/tgdrive/teldrive/internal/cache"
 	"github.com/tgdrive/teldrive/internal/logging"
 	"github.com/tgdrive/teldrive/pkg/types"
 	"go.uber.org/zap"
@@ -26,21 +27,26 @@ type authAttemptManager struct {
 }
 
 type authAttempt struct {
-	id             string
-	authType       api.AuthAttemptAuthType
-	state          api.AuthAttemptState
-	commands       chan authAttemptCommand
-	subscribers    map[chan []byte]struct{}
-	latest         []byte
-	token          string
-	phoneCodeHash  string
-	session        *api.AuthAttemptSession
-	message        string
-	bootstrap      bool
-	bootstrapUser  string
-	bootstrapPass  string
-	bootstrapName  string
-	consumed       bool
+	id            string
+	authType      api.AuthAttemptAuthType
+	state         api.AuthAttemptState
+	commands      chan authAttemptCommand
+	subscribers   map[chan []byte]struct{}
+	latest        []byte
+	token         string
+	phoneCodeHash string
+	session       *api.AuthAttemptSession
+	message       string
+	bootstrap     bool
+	bootstrapUser string
+	bootstrapPass string
+	bootstrapName string
+	consumed      bool
+	// ownerUserID is set for re-auth attempts created by a signed-in user; the
+	// attempt can only be driven by that same user.
+	ownerUserID    int64
+	reauth         bool
+	sessionDate    int32
 	mu             sync.RWMutex
 	cancel         context.CancelFunc
 	done           chan struct{}
@@ -440,10 +446,44 @@ func (a *apiService) completeAuthAttempt(ctx context.Context, attempt *authAttem
 		count, err := a.userCount(ctx)
 		if err == nil && count == 0 {
 			event.BootstrapRequired = true
+			attempt.bootstrap = true
+		}
+	}
+	if attempt.reauth {
+		if err := a.applyReauthSession(ctx, attempt, event.Session); err != nil {
+			attempt.publish(authAttemptEvent{Type: "error", Message: err.Error()})
+			return nil
 		}
 	}
 	attempt.publish(event)
 	a.scheduleAttemptCleanup(attempt.id, time.Minute)
+	return nil
+}
+
+// applyReauthSession stores the freshly authenticated Telegram session for the
+// attempt owner and refreshes the in-memory cache. It never touches
+// password_hash, files, channels, scan_tasks or topic_id.
+func (a *apiService) applyReauthSession(ctx context.Context, attempt *authAttempt, sess *api.AuthAttemptSession) error {
+	if attempt.ownerUserID == 0 || sess == nil || sess.Session == "" {
+		return errors.New("re-auth attempt has no owner or session")
+	}
+	var sessionDate *int32
+	if attempt.sessionDate != 0 {
+		d := attempt.sessionDate
+		sessionDate = &d
+	}
+	if err := a.repo.Sessions.UpdateTgSessionForUser(ctx, attempt.ownerUserID, sess.Session, sessionDate); err != nil {
+		return err
+	}
+	// Invalidate cached session rows so the next request picks up the new
+	// tg_session string.
+	rows, err := a.repo.Sessions.GetByUserID(ctx, attempt.ownerUserID)
+	if err == nil {
+		for _, row := range rows {
+			_ = a.cache.Delete(ctx, cache.KeySessionID(row.ID.String()))
+		}
+	}
+	_ = a.cache.Delete(ctx, cache.KeyUserSessions(attempt.ownerUserID))
 	return nil
 }
 

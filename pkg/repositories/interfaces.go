@@ -142,6 +142,7 @@ type SessionRepository interface {
 	GetByRefreshTokenHash(ctx context.Context, refreshTokenHash string) (*model.Sessions, error)
 	GetByUserID(ctx context.Context, userID int64) ([]model.Sessions, error)
 	UpdateRefreshTokenHash(ctx context.Context, id uuid.UUID, refreshTokenHash string) error
+	UpdateTgSessionForUser(ctx context.Context, userID int64, tgSession string, sessionDate *int32) error
 	Revoke(ctx context.Context, id uuid.UUID) error
 }
 
