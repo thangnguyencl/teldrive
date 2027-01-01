@@ -23,6 +23,11 @@ func (s *rawService) BackupExport(ctx context.Context, req api.OptBackupExportRe
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(bundle)))
+	// The bundle is already gzip-compressed by us; never let an intermediary
+	// add Content-Encoding: gzip (which would cause double decompression and a
+	// wrong "null" entry in some file managers).
+	w.Header().Del("Content-Encoding")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, err = w.Write(bundle)
 	return err
