@@ -49,13 +49,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: teldrive-ui/pnpm-lock.yaml
 
       - name: Install UI dependencies and build UI
         working-directory: teldrive-ui
         run: |
-          pnpm install --frozen-lockfile
+          pnpm install --no-frozen-lockfile
           pnpm run build
 
       - name: Copy UI dist into teldrive/ui/dist
