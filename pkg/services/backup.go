@@ -562,13 +562,17 @@ func validateManifest(m *BundleManifest) error {
 	return nil
 }
 
-// checkChannelAccess asks Telegram whether the current session can see each channel.
+// checkChannelAccess asks Telegram whether the current session can see each
+// channel. The Telegram calls are bounded by a short timeout: a dead or
+// revoked session must never hang the preview/restore request.
 func (a *apiService) checkChannelAccess(ctx context.Context, tgSession string, ids []int64) []ChannelAccess {
 	out := make([]ChannelAccess, 0, len(ids))
 	if len(ids) == 0 {
 		return out
 	}
-	client, err := a.telegram.AuthClient(ctx, tgSession, 3)
+	checkCtx, cancel := context.WithTimeout(ctx, channelAccessTimeout)
+	defer cancel()
+	client, err := a.telegram.AuthClient(checkCtx, tgSession, 1)
 	if err != nil {
 		for _, id := range ids {
 			out = append(out, ChannelAccess{ChannelID: id, Accessible: false, Error: "telegram client unavailable"})
@@ -577,10 +581,13 @@ func (a *apiService) checkChannelAccess(ctx context.Context, tgSession string, i
 	}
 	for _, id := range ids {
 		access := ChannelAccess{ChannelID: id}
-		channel, err := a.telegram.GetChannelFull(ctx, client, id)
+		channel, err := a.telegram.GetChannelFull(checkCtx, client, id)
 		if err != nil {
 			access.Accessible = false
 			access.Error = err.Error()
+			if checkCtx.Err() != nil {
+				access.Error = "telegram check timed out"
+			}
 		} else {
 			access.Accessible = true
 			access.ChannelName = channel.Title
@@ -589,6 +596,8 @@ func (a *apiService) checkChannelAccess(ctx context.Context, tgSession string, i
 	}
 	return out
 }
+
+const channelAccessTimeout = 15 * time.Second
 
 // BackupRestore imports a bundle for the current admin user in a single DB
 // transaction. Parent folders are inserted before their children.
