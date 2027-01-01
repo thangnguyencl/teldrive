@@ -1,113 +1,90 @@
-# Teldrive (bản fork `thangnguyencl`)
+# Teldrive
 
-Teldrive là công cụ giúp quản lý và lưu trữ tệp trên Telegram thông qua tài khoản Telegram của bạn.
-Bản fork này bổ sung đăng nhập bằng tài khoản/mật khẩu, giao diện tiếng Việt, sao lưu/khôi phục dữ liệu
-và sửa luồng tải tệp. Mã nguồn:
+Teldrive là công cụ tự lưu trữ giúp quản lý tệp trên Telegram thông qua tài khoản Telegram của bạn: tải lên, tải xuống, phát trực tiếp, chia sẻ tệp và quản lý theo thư mục — kèm giao diện web và hỗ trợ Rclone.
 
-- Máy chủ: https://github.com/thangnguyencl/teldrive
-- Giao diện: https://github.com/thangnguyencl/teldrive-ui
-- Docker image: `ghcr.io/thangnguyencl/teldrive:latest` (build tự động bởi GitHub Actions)
+Bản fork này bổ sung đăng nhập bằng tài khoản/mật khẩu, giao diện tiếng Việt, sao lưu/khôi phục dữ liệu và các cải tiến tải tệp.
 
 ---
 
-## 1. Tổng quan những thay đổi của bản fork
+## 1. Tính năng bổ sung trong bản fork
 
-### 1.1. Đăng nhập bằng tên người dùng / mật khẩu và tạo quản trị viên lần đầu
+### 1.1. Đăng nhập bằng tên người dùng / mật khẩu
 
-- Thêm tùy chọn `jwt.password-auth` (mặc định `false` để tương thích ngược).
+- Tùy chọn cấu hình `jwt.password-auth` (mặc định `false` để tương thích ngược).
 - Khi bật `password-auth = true`:
-  - **Lần đầu chưa có người dùng nào**: giao diện hiển thị trình hướng dẫn tạo tài khoản quản trị
-    (nhập tên đăng nhập, tên hiển thị, mật khẩu ≥ 8 ký tự) rồi xác thực Telegram một lần bằng QR hoặc mã OTP.
-    Sau khi xác thực, máy chủ tạo tài khoản quản trị kèm mật khẩu đã băm (bcrypt) và lưu phiên Telegram
-    để các lần sau không cần Telegram nữa.
-  - **Các lần sau**: chỉ cần đăng nhập bằng tên người dùng và mật khẩu.
-  - Các điểm cuối mới: `POST /api/auth/password/login`, `POST /api/auth/password/bootstrap`,
-    `GET /api/auth/password/status`.
-  - Khi bật chế độ này, `POST /api/auth/login` kiểu cũ (Telegram) bị từ chối với mã `409`.
-- Bảng cơ sở dữ liệu: thêm cột `password_hash`, `password_changed_at` và bộ lọc duy nhất theo
-  `lower(user_name)` cho người dùng có mật khẩu (migration `20260405120000_password_auth.sql`).
+  - **Lần đầu tiên (chưa có người dùng)**: giao diện hiển thị trình hướng dẫn tạo tài khoản quản trị (tên đăng nhập, tên hiển thị, mật khẩu ≥ 8 ký tự), sau đó xác thực Telegram **một lần** bằng QR hoặc mã OTP. Sau khi xác thực, máy chủ tạo tài khoản với mật khẩu đã băm (bcrypt) và lưu phiên Telegram cho các lần sau.
+  - **Các lần sau**: chỉ cần đăng nhập bằng tên người dùng và mật khẩu, không cần Telegram.
+  - Điểm cuối: `POST /api/auth/password/login`, `POST /api/auth/password/bootstrap`, `GET /api/auth/password/status`.
+  - Khi bật chế độ này, `POST /api/auth/login` kiểu cũ bị từ chối với mã `409`.
+- Bảng `users` có thêm cột `password_hash`, `password_changed_at` và ràng buộc duy nhất theo `lower(user_name)` (migration `20260405120000_password_auth.sql`).
 
-### 1.2. Giao diện tiếng Việt được đóng gói vào `ui/dist`
+### 1.2. Giao diện tiếng Việt
 
-- Toàn bộ chuỗi hiển thị được dịch tập trung tại `src/i18n/vi.ts` và `src/i18n/file-browser.ts` trong repo `teldrive-ui`.
-- GitHub Actions của `teldrive` luôn kéo bản `main` mới nhất của `teldrive-ui`, chạy `pnpm install` + `vite build`
-  rồi chép toàn bộ thư mục `dist` vào `ui/dist` trước khi build Docker image (không dùng bản stub).
-- Khi tự build bằng Dockerfile, hãy chép `dist` của `teldrive-ui` vào `ui/dist` trước khi chạy `docker build`.
+- Toàn bộ chuỗi hiển thị được dịch tập trung trong `src/i18n/vi.ts` và `src/i18n/file-browser.ts` của repo giao diện.
+- Docker image được build tự động qua GitHub Actions: luôn lấy bản `main` mới nhất của repo giao diện, chạy `pnpm install` + `vite build` rồi chép `dist` vào `ui/dist` trước khi build binary Go.
+- Hỗ trợ chuyển giao diện theo ngôn ngữ của trình duyệt.
 
-### 1.3. Sao lưu và khôi phục dữ liệu (gói `.tar.gz`)
+### 1.3. Sao lưu và khôi phục dữ liệu (`.tar.gz`)
 
-- Trang **Cài đặt → Sao lưu** trong giao diện cho phép:
-  - **Xuất gói sao lưu (.tar.gz)** gồm:
-    - `manifest.json`: `schema_version`, `exported_at`, `channel_ids`, `app_version`, `includes_secrets`;
-    - `metadata.json`: cây thư mục, danh sách tệp, thông tin từng phần (parts/message_id + salt),
-      kênh, tổng số thư mục/tệp/dung lượng (`has_db_dump` khi có dump) — **không** chứa `password_hash`,
-      không chứa bảng `users`, `bots`, `kv`, `sessions`, `file_shares`, `events`, `uploads`, `scan_tasks`;
-    - `CONFIG_README.txt`: ghi chú nội dung gói, các cấu hình cần khớp khi khôi phục sang bản cài mới
-      (mặc định ẩn giá trị nhạy cảm; chỉ điền khi xuất với `include_secrets = true`);
-    - `postgres.dump` (**tùy chọn**, bật ô "Kèm dump PostgreSQL"): bản dump SQL đầy đủ do `pg_dump`
-      tạo — chứa mọi bảng/cột (kể cả `users.password_hash`, `files.topic_id`, `scan_tasks`,
-      `channels`, `uploads`, `bots`, `kv`, `file_shares`, `events`) và giữ nguyên được chúng khi khôi phục.
-  - **Xem trước và khôi phục**: đọc `manifest.json`, kiểm tra tương thích `schema_version`,
-    tự động gán lại `user_id` theo quản trị viên đang đăng nhập, nạp thư mục cha trước con
-    trong **một giao dịch cơ sở dữ liệu**, và trả về báo cáo số thư mục/tệp cùng danh sách
-    `channel_id` cần quyền truy cập trên Telegram.
-  - Giao diện hiển thị cảnh báo rõ nếu thiếu quyền truy cập kênh Telegram hoặc thiếu phiên Telegram.
-- Các điểm cuối: `POST /api/backup/export`, `POST /api/backup/preview`, `POST /api/backup/import`.
-  - `export` nhận `{"include_secrets": bool, "include_db_dump": bool}`. Khi `include_db_dump = true`,
-    máy chủ chạy `pg_dump --inserts --no-owner --no-privileges` (có sẵn trong image nhờ `postgresql-client`)
-    và thêm `postgres.dump` vào gói; nếu thiếu `pg_dump` sẽ trả lỗi 500 rõ ràng ("pg_dump binary not available...").
-  - `import` nhận header `X-Restore-DB: 1` để nạp lại `postgres.dump` bằng `psql` (ON_ERROR_STOP=1) trước khi
-    áp metadata; không gửi header thì chỉ metadata được áp dụng.
-  - `preview` trả `has_db_dump`, `db_dump_size_bytes` và cảnh báo để giao diện hiển thị tùy chọn "Khôi phục kèm DB dump".
+- Trang **Cài đặt → Sao lưu**:
+  - **Xuất gói sao lưu**: gồm `manifest.json` (`schema_version`, `exported_at`, `channel_ids`, phiên bản ứng dụng), `metadata.json` (cây thư mục, danh sách tệp, parts/message_id + salt, kênh, tổng dung lượng — **không** chứa `password_hash`), `CONFIG_README.txt` (ghi chú nội dung gói và các cấu hình cần khớp; mặc định ẩn giá trị nhạy cảm).
+  - **Tùy chọn "Kèm dump PostgreSQL"** (`include_db_dump = true`): thêm tệp `postgres.dump` (SQL dump đầy đủ do `pg_dump` tạo) vào gói — chứa mọi bảng/cột (kể cả `users.password_hash`, `files.topic_id`, `scan_tasks`, `channels`, `uploads`, `bots`, `kv`, `file_shares`, `events`).
+  - **Xem trước và khôi phục**: kiểm tra tương thích `schema_version`, gán lại `user_id` theo quản trị viên đang đăng nhập, nhập thư mục cha trước con trong **một giao dịch cơ sở dữ liệu**, báo cáo số thư mục/tệp cùng danh sách `channel_id` cần quyền truy cập Telegram, cảnh báo nếu thiếu quyền kênh hoặc thiếu phiên Telegram.
+  - **Khôi phục kèm DB dump**: nếu gói có `postgres.dump`, có thể chọn nạp lại toàn bộ CSDL bằng `psql` (tùy chọn `X-Restore-DB: 1` trong yêu cầu import) trước khi áp metadata.
+- Điểm cuối: `POST /api/backup/export`, `POST /api/backup/preview`, `POST /api/backup/import`.
 
-### 1.6. Ảnh hưởng từ bản fork gốc (tóm tắt)
+### 1.4. Kết nối lại / đăng nhập lại Telegram bằng OTP
 
-- Cơ sở dữ liệu gốc của repo `thangnguyencl/teldrive` (fork từ `tgdrive`) có bảng `users`, `files`,
-  `channels`, `uploads`, `bots`, `kv`, `file_shares`, `events`, `sessions`, `api_keys`, `periodic_jobs`;
-  bản cài cũ (image `tuthanika` từng chạy) còn có thêm `scan_tasks` và cột `files.topic_id`/`channels.topic_id`.
-  Gói **metadata** hiện **không** chứa các bảng/cột này (vốn không nằm trong cấu trúc `BundleMetadata`).
-  Gói **có kèm `postgres.dump`** sẽ giữ được toàn bộ các bảng/cột trên và cả `password_hash`.
+- Dành cho người dùng đã đăng nhập bằng mật khẩu, dùng khi phiên Telegram hết hạn hoặc sau khi khôi phục dữ liệu sang máy chủ mới.
+- Điểm cuối (yêu cầu session web hợp lệ): `POST /api/auth/telegram/attempts`, `GET/DELETE /api/auth/telegram/attempts/{id}`, `POST .../phone/send-code`, `POST .../phone/sign-in`, `POST .../password` (hỗ trợ tài khoản có 2FA Telegram).
+- Sau khi xác thực OTP thành công, `tg_session` của đúng người dùng hiện tại được cập nhật; `password_hash` và dữ liệu tệp/kênh giữ nguyên.
+- Giao diện: nút **"Đăng nhập lại Telegram (OTP)"** tại **Cài đặt → Tài khoản** và **"Kết nối lại Telegram (OTP)"** tại **Cài đặt → Sao lưu**.
 
-### 1.4. Sửa luồng tải / phát tệp (`mediaUrl` và `sharedMediaUrl`)
+### 1.5. Sửa luồng tải / phát tệp
 
-- Giao diện cũ gọi `/api/files/{id}/{tên-tệp}?hash=...&download=1`, trong khi máy chủ mới chỉ phục vụ
-  `/api/files/{id}/content` (xác thực bằng cookie `access_token`) và
-  `/api/shares/{id}/files/{fileId}/content` (cookie `share_token`).
-- Đã sửa `mediaUrl` và `sharedMediaUrl` trong `src/utils/common.ts` (repo `teldrive-ui`) để dùng đúng
-  đường dẫn mới; nút tải trong hộp xem trước cũng được sửa tương ứng.
-- Kết quả: bấm tải tệp trả `200 OK` kèm `Content-Disposition: attachment` thay vì lỗi 404.
+- Giao diện dùng `/api/files/{id}/content` và `/api/shares/{id}/files/{fileId}/content` (đúng endpoint của máy chủ), xác thực bằng cookie `access_token`/`share_token`.
+- File tải về có tên `teldrive-backup-YYYYMMDD-HHMMSS.tar.gz` và không bị trình duyệt di động tự giải nén/đổi tên sai.
 
-### 1.5. Đồng bộ migration
+### 1.6. Đồng bộ migration
 
-- Bổ sung đầy đủ các migration còn thiếu so với bản cài cũ (từ nhánh `dev1` của kho gốc):
-  `20260305120000_auth_sessions_v2`, `20260307170000_api_keys`, `20260313110000_periodic_jobs`,
-  `20260326125500_files_upsert_conflict_target`, `20260405120000_password_auth`.
-- **Lưu ý quan trọng**: migration `auth_sessions_v2` sẽ `TRUNCATE bảng teldrive.sessions`.
-  Nếu bản cài cũ của bạn chưa chạy migration này thì tất cả phiên Telegram đã lưu sẽ bị xoá —
-  người dùng cần đăng nhập Telegram lại một lần. Hãy sao lưu cơ sở dữ liệu trước khi nâng cấp.
-- Đã sửa lỗi truy vấn danh sách bot (Jet `alias:"bots.token"`) để `GET /api/users/config` trả về đủ bot sau khi thêm.
+- Bổ sung đầy đủ các migration còn thiếu (`20260305120000_auth_sessions_v2`, `20260307170000_api_keys`, `20260313110000_periodic_jobs`, `20260326125500_files_upsert_conflict_target`, `20260405120000_password_auth`, ...).
+- **Lưu ý**: migration `auth_sessions_v2` sẽ `TRUNCATE bảng sessions` — nếu bản cài cũ chưa chạy migration này, các phiên Telegram đã lưu sẽ bị xoá và cần đăng nhập Telegram lại một lần. Hãy sao lưu CSDL trước khi nâng cấp.
+- Sửa lỗi truy vấn danh sách bot (Jet alias) để `GET /api/users/config` trả về đủ bot sau khi thêm.
 
 ---
 
-## 2. Cài đặt và cập nhật
+## 2. Cài đặt trên Linux / Ubuntu
 
-### 2.1. Dùng Docker image build sẵn từ GitHub Actions / GHCR (khuyến nghị)
+### 2.1. Yêu cầu
 
-Ảnh mới được GitHub Actions build sau mỗi lần push vào nhánh `main` (workflow `build-docker.yml`),
-có tag `latest`, `main`, `sha-<commit>`. Trên VPS chỉ cần pull:
+- Ubuntu 20.04 trở lên (hoặc distro Linux có Docker Engine).
+- Docker Engine + Docker Compose plugin.
+- PostgreSQL có extension `pgroonga` (dùng image `groonga/pgroonga:latest-alpine-17`).
+- Một tài khoản Telegram (đăng nhập một lần để tạo quyền truy cập).
+
+Cài Docker trên Ubuntu:
 
 ```sh
-cd /root/teldrive
-docker compose pull teldrive
-docker compose up -d --no-deps teldrive
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+  https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 ```
 
+### 2.2. Dùng Docker image có sẵn (khuyến nghị)
 
-Không cần tự biên dịch trên VPS (máy yếu có thể bị OOM khi build Go/Docker). Workflow
-`.github/workflows/build-docker.yml` tự động build image `linux/amd64` mỗi khi `main` thay đổi và đẩy lên
-`ghcr.io/thangnguyencl/teldrive:latest` (kèm tag `main` và `sha-<commit>`).
+Image được GitHub Actions build và đẩy lên GHCR: **`ghcr.io/thangnguyencl/teldrive:latest`** (kèm tag `main`, `sha-<commit>`).
 
-`docker-compose.yml` mẫu (giữ nguyên cổng hiện tại, volume, mạng và các dịch vụ khác):
+Tạo thư mục làm việc và `docker-compose.yml`:
+
+```sh
+sudo mkdir -p /opt/teldrive && cd /opt/teldrive
+```
 
 ```yaml
 services:
@@ -134,7 +111,7 @@ services:
       - postgres
     environment:
       - POSTGRES_USER=teldrive
-      - POSTGRES_PASSWORD=your_password
+      - POSTGRES_PASSWORD=change-me
       - POSTGRES_DB=postgres
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -154,158 +131,138 @@ volumes:
     external: true
 ```
 
-Cập nhật lên bản mới (chỉ lại container `teldrive`, không đụng cơ sở dữ liệu):
+Tạo mạng và volume dùng chung, sau đó khởi động:
 
 ```sh
-cd /root/teldrive
-docker compose pull teldrive
-docker compose up -d --no-deps teldrive
-docker logs teldrive --tail 30
+docker network create postgres
+docker volume create postgres_data
 ```
 
-Nếu máy chủ chưa đăng nhập GHCR (image private) thì đăng nhập trước:
-
-```sh
-echo <GH_TOKEN> | docker login ghcr.io -u thangnguyencl --password-stdin
-```
-
-> **Chỉ pull image, không build trên VPS**: máy VPS 2GB RAM không đủ để biên dịch Go trong Docker
-> (đã gặp lỗi `signal: killed` khi build). Hãy để GitHub Actions build và chỉ `docker compose pull`.
-
-### 2.2. Cấu hình `config.toml` và biến môi trường quan trọng
+### 2.3. Cấu hình `config.toml`
 
 ```toml
 [db]
-data-source = "postgres://teldrive:your_password@postgres_db/postgres?sslmode=disable"
+data-source = "postgres://teldrive:change-me@postgres_db/postgres?sslmode=disable"
 
 [jwt]
-password-auth = true               # bật đăng nhập bằng tên người dùng / mật khẩu
-allowed-users = ["ten_telegram"]   # danh sách username Telegram được phép (để trống = cho phép tất cả)
-secret = "..."                     # khóa ký JWT — KHÔNG đổi khi nâng cấp nếu còn phiên cũ
-session-time = "30d"               # hoặc "24h"
+password-auth = true
+allowed-users = []              # danh sách username Telegram được phép; để trống = cho phép tất cả
+secret = "<chuỗi bí mật ngẫu nhiên, ví dụ: openssl rand -hex 32>"
+session-time = "30d"
 
 [tg.uploads]
-encryption-key = "..."             # khóa mã hóa tệp đã tải lên — PHẢI giữ nguyên khi nâng cấp
+encryption-key = "<khóa mã hóa tệp, giữ nguyên khi nâng cấp>"
 
 [tg]
-app-id = 
-app-hash = ""
+app-id = <Telegram API ID>
+app-hash = "<Telegram API Hash>"
 ```
 
-- Có thể đặt qua biến môi trường: `TELDRIVE_JWT_PASSWORD_AUTH=true`, `TELDRIVE_JWT_SECRET=...`,
-  `TELDRIVE_DB_DATA_SOURCE=...`, `TELDRIVE_TG_UPLOADS_ENCRYPTION_KEY=...`.
-- **Giữ nguyên** `jwt.secret`, `tg.uploads.encryption-key`, `tg.app-id`/`app-hash` và toàn bộ phiên Telegram
-  trong cơ sở dữ liệu khi nâng cấp để không mất dữ liệu hoặc phải đăng nhập lại.
-- Bật `password-auth = true` khi cơ sở dữ liệu **đã có người dùng** mà người dùng chưa có `password_hash`
-  thì họ sẽ không đăng nhập bằng mật khẩu được — xem mục 2.3.
-- **Không đụng cổng 443, Xray, 3x-ui hay các dịch vụ khác**: teldrive chỉ dùng cổng riêng (ví dụ `8081`)
-  và mạng Docker `postgres`. Chỉ thao tác container `teldrive` và `postgres_db` của bạn.
+- Lấy `app-id`/`app-hash` tại https://my.telegram.org → API development tools.
+- Có thể đặt cấu hình bằng biến môi trường: `TELDRIVE_JWT_PASSWORD_AUTH=true`, `TELDRIVE_JWT_SECRET=...`, `TELDRIVE_DB_DATA_SOURCE=...`, `TELDRIVE_TG_UPLOADS_ENCRYPTION_KEY=...`.
+- **Giữ nguyên** `jwt.secret`, `tg.uploads.encryption-key`, `tg.app-id`/`app-hash` và dữ liệu CSDL khi nâng cấp để không mất dữ liệu hoặc phải đăng nhập lại.
+- Không mở `8080` ra ngoài nếu không cần; có thể đặt sau reverse proxy (Nginx/Caddy) trên cổng riêng.
 
-### 2.3. Xử lý tài khoản cũ chưa có `password_hash`
+Khởi động và cập nhật:
 
-Sau khi nâng cấp, tài khoản cũ tồn tại trong bảng `teldrive.users` nhưng `password_hash` là `NULL`.
-Có hai cách:
+```sh
+docker compose up -d
+docker compose ps
+docker logs -f teldrive
+```
 
-**Cách A — đặt mật khẩu bằng bcrypt cho tài khoản hiện có (nhanh, giữ nguyên dữ liệu):**
+Cập nhật lên bản mới (chỉ lại container teldrive):
 
-1. Tạo hash bcrypt cost 12 (ví dụ ngay trên VPS):
+```sh
+docker compose pull teldrive
+docker compose up -d --no-deps teldrive
+```
+
+Nếu GHCR yêu cầu đăng nhập:
+
+```sh
+echo <GH_TOKEN> | docker login ghcr.io -u <github-user> --password-stdin
+```
+
+> Không cần tự biên dịch Go trên server: dùng image build sẵn qua GitHub Actions để tránh tốn RAM/CPU và tránh lỗi build.
+
+### 2.4. Tự build (tùy chọn)
+
+Repo có `Dockerfile` (build binary Go + UI đã được chép sẵn vào `ui/dist`):
+
+```sh
+# tùy chọn: lấy UI mới nhất
+git clone https://github.com/thangnguyencl/teldrive-ui
+cd teldrive-ui && pnpm install && pnpm run build && cd ..
+cp -r teldrive-ui/dist ui/dist
+
+docker build -t teldrive:local .
+```
+
+### 2.5. Tạo tài khoản quản trị lần đầu
+
+1. Mở giao diện web (ví dụ `http://<địa-chỉ-server>:8081`).
+2. Nhập **tên đăng nhập**, **tên hiển thị**, **mật khẩu** (≥ 8 ký tự).
+3. Chọn **QR** (quét bằng Telegram) hoặc **Phone** → nhận mã OTP → nhập → hoàn tất.
+4. Đăng nhập lại bằng tên người dùng + mật khẩu ở các lần sau.
+
+### 2.6. Xử lý tài khoản cũ chưa có `password_hash`
+
+Sau nâng cấp, tài khoản cũ có thể chưa có mật khẩu. Cách nhanh: đặt `password_hash` bằng bcrypt cost 12.
 
 ```sh
 PASS='MatKhauTam123'
 HASH=$(python3 -c "import crypt,sys; print(crypt.crypt(sys.argv[1], crypt.mksalt(crypt.METHOD_BLOWFISH, rounds=4096)))" "$PASS")
 echo "$HASH"   # dạng $2b$12$...
-```
 
-2. Cập nhật vào cơ sở dữ liệu:
-
-```sh
 docker exec postgres_db psql -U teldrive -d postgres -v h="$HASH" \
   -c "UPDATE teldrive.users SET password_hash = :'h', password_changed_at = timezone('utc'::text, now()), updated_at = timezone('utc'::text, now()) WHERE user_name = 'ten_dang_nhap';"
 ```
 
-3. Đăng nhập bằng tên người dùng (không phân biệt hoa thường) và mật khẩu vừa đặt.
+> Để đăng nhập bằng mật khẩu thành công, CSDL cần có ít nhất một phiên Telegram trong bảng `sessions`. Nếu bảng trống (ví dụ sau migration `auth_sessions_v2`), hãy đăng nhập Telegram một lần bằng giao diện khi `password-auth = false`, hoặc dùng chức năng **"Đăng nhập lại Telegram (OTP)"** trong Cài đặt sau khi đã có mật khẩu.
 
-> Lưu ý: để đăng nhập bằng mật khẩu thành công, cơ sở dữ liệu cần có ít nhất một phiên Telegram
-> trong `teldrive.sessions` (máy chủ dùng phiên đó để gọi Telegram). Nếu bảng `sessions` trống
-> (ví dụ sau migration `auth_sessions_v2`), hãy đăng nhập Telegram qua giao diện một lần khi
-> `password-auth = false`, hoặc khôi phục phiên từ bản sao lưu cũ.
-
-**Cách B — tạo tài khoản mới từ đầu bằng trình hướng dẫn bootstrap:**
-
-1. Sao lưu cơ sở dữ liệu (mục 3).
-2. Xoá dữ liệu tài khoản cũ: `sessions`, `api_keys`, `bots`, `channels`, `scan_tasks`, `users`
-   (bảng `files` không có khóa ngoại tới `users` nên **vẫn giữ nguyên tệp**).
-3. Đặt `password-auth = true`, khởi động lại, mở giao diện ở tab ẩn danh và làm theo wizard
-   "Tạo tài khoản quản trị" (xác thực Telegram một lần bằng QR/OTP).
-
-### 2.4. Kiểm tra sau khi nâng cấp
+### 2.7. Kiểm tra sau cài đặt / nâng cấp
 
 ```sh
-docker ps --format "{{.Names}} {{.Status}}"                  # teldrive + postgres_db đều Up/healthy
-docker logs teldrive --tail 30                                # không thấy lỗi migration / crash
-curl -s http://127.0.0.1:8081/api/auth/password/status       # {"enabled":true,"hasUsers":true,"bootstrapRequired":false}
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8081/   # 200
-```
+docker ps --format "{{.Names}} {{.Status}}"
+docker logs teldrive --tail 30
+curl -s http://127.0.0.1:8081/api/auth/password/status
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8081/
 
-Kiểm tra dữ liệu:
-
-```sh
 docker exec postgres_db psql -U teldrive -d postgres -tAc \
   "SELECT (SELECT count(*) FROM teldrive.files) AS files, (SELECT count(*) FROM teldrive.users) AS users, (SELECT count(*) FROM teldrive.sessions) AS sessions, (SELECT count(*) FROM teldrive.bots) AS bots;"
 ```
 
-Trên giao diện: đăng nhập → mở My Drive (thấy danh sách tệp) → bấm tải một tệp để xác nhận trả về tệp
-(không còn lỗi 404) → vào **Cài đặt → Sao lưu** thử xuất gói `.tar.gz` → **Cài đặt → Tài khoản** kiểm tra bot/kênh.
+Trên giao diện: đăng nhập → My Drive hiển thị danh sách tệp → tải thử một tệp → **Cài đặt → Sao lưu** thử xuất gói `.tar.gz` → **Cài đặt → Tài khoản** kiểm tra bot/kênh.
 
 ---
 
 ## 3. Sao lưu và khôi phục
 
-### 3.1. Sao lưu
+### 3.1. Qua giao diện
 
-**A. Qua giao diện (khuyến nghị cho việc chuyển sang bản cài mới):**
+- **Cài đặt → Sao lưu → "Xuất gói sao lưu (.tar.gz)"**: gói metadata (`manifest.json`, `metadata.json`, `CONFIG_README.txt`).
+- Bật **"Kèm dump cơ sở dữ liệu PostgreSQL (postgres.dump)"** nếu muốn gói có đầy đủ dữ liệu các bảng (kể cả `password_hash`, `topic_id`, `scan_tasks`). Dung lượng gói sẽ lớn hơn và việc xuất mất thêm vài giây (chạy `pg_dump`).
+- Khi khôi phục: tải gói lên, xem trước, bấm **Khôi phục**; nếu gói có `postgres.dump` có thể bật **"Khôi phục kèm DB dump (ghi đè CSDL hiện tại)"**.
+- Tệp được tham chiếu theo `channel_id` + message id trên Telegram → bản cài đích cần tài khoản Telegram có quyền truy cập các kênh đã liệt kê.
+- Lưu ý phiên bản client: `pg_dump`/`psql` trong image (`postgresql17-client` trên `alpine:3.22`) cần cùng hoặc mới hơn bản chính của PostgreSQL server.
 
-- **Cài đặt → Sao lưu → "Xuất gói sao lưu (.tar.gz)"**: tải gói gồm `manifest.json`, `metadata.json`,
-  `CONFIG_README.txt`. Gói không chứa mật khẩu hay khóa bí mật.
-- Lưu ý phiên bản `pg_dump`: client phải cùng hoặc mới hơn bản chính của PostgreSQL server (ví dụ server 17 cần
-  `postgresql17-client`); image đã cài `postgresql17-client` trên `alpine:3.22`. Nếu server khác bản chính, đổi
-  gói client trong Dockerfile tương ứng. Khi lệch phiên bản, export sẽ báo lỗi 500 kèm thông báo
-  `pg_dump: error: aborting because of server version mismatch`.
-- Ô **"Kèm dump cơ sở dữ liệu PostgreSQL (postgres.dump)"** (mặc định tắt): thêm file dump SQL đầy đủ do `pg_dump` tạo.
-  **Lưu ý dung lượng**: dump chứa toàn bộ bảng (users, files kèm parts, channels, uploads, bots, kv, file_shares,
-  events, scan_tasks...); với DB hiện tại ~200 tệp/1 kênh gói metadata ~20 KB còn gói kèm dump có thể lên hàng trăm KB
-  đến vài MB (và tăng theo số bản ghi `scan_tasks`/`job`). Việc xuất sẽ mất thêm vài giây vì chạy `pg_dump`.
-- Khi tải gói, giao diện đặt `Content-Type: application/octet-stream` và giữ tên `teldrive-backup-YYYYMMDD-HHMMSS.tar.gz`
-  để Chrome Android/trình quản lý file không tự giải nén hay đổi tên thành `.tar`.
-- Gói có thể khôi phục sang bản cài Teldrive khác; khi khôi phục, dữ liệu được gán cho quản trị viên
-  đang đăng nhập ở bản cài đích (`user_id` tự động gán lại). Tệp được tham chiếu theo
-  `channel_id` + message id trên Telegram, vì vậy **bản cài đích phải có quyền truy cập các kênh
-  Telegram được liệt kê** (tài khoản Telegram của quản trị viên đích phải là thành viên có quyền đọc các kênh đó).
-
-**Khôi phục kèm DB dump:** nếu gói có `postgres.dump`, giao diện hiện tùy chọn **"Khôi phục kèm DB dump (ghi đè CSDL hiện tại)"**;
-khi bật, máy chủ nhận header `X-Restore-DB: 1`, chạy `psql --set ON_ERROR_STOP=1 --no-owner --no-privileges --dbname <DB>` với nội dung
-`postgres.dump` (giữ nguyên `password_hash`, `scan_tasks`, `topic_id`), sau đó mới áp metadata. Không bật thì chỉ metadata được nạp.
-Có thể khôi phục thủ công ngoài giao diện: `docker exec -i postgres_db psql -U teldrive -d postgres --set ON_ERROR_STOP=1 < postgres.dump`
-(trích từ gói: `tar -xzf teldrive-backup-....tar.gz postgres.dump`).
-
-**B. Sao lưu toàn bộ cơ sở dữ liệu (khuyến nghị trước mọi thao tác nâng cấp/reset):**
+### 3.2. Sao lưu toàn bộ cơ sở dữ liệu (khuyến nghị trước khi nâng cấp)
 
 ```sh
-TS=$(date +%Y%m%d-%H%M)
-BK=/root/backup-teldrive-$TS
+BK=/opt/teldrive-backup-$(date +%Y%m%d-%H%M)
 mkdir -p "$BK"
 docker exec postgres_db pg_dump -U teldrive -d postgres -Fc > "$BK/postgres.dump"
 docker exec postgres_db pg_dump -U teldrive -d postgres --inserts > "$BK/postgres-inserts.sql"
-cp /root/teldrive/docker-compose.yml /root/teldrive/config.toml "$BK/"
+cp /opt/teldrive/docker-compose.yml /opt/teldrive/config.toml "$BK/"
 ls -la "$BK"
 ```
 
-Kiểm tra bản dump hợp lệ: `docker exec -i postgres_db pg_restore -l < "$BK/postgres.dump" | head`.
+Kiểm tra bản dump: `docker exec -i postgres_db pg_restore -l < "$BK/postgres.dump" | head`.
 
-### 3.2. Khôi phục toàn bộ cơ sở dữ liệu
+Khôi phục:
 
 ```sh
-BK=/root/backup-teldrive-YYYYMMDD-HHMM
 docker stop teldrive
 docker exec -i postgres_db pg_restore -U teldrive -d postgres --clean --if-exists --no-owner < "$BK/postgres.dump"
 docker start teldrive
@@ -314,49 +271,36 @@ docker logs teldrive --tail 30
 
 ### 3.3. Lưu ý khi chuyển sang bản cài mới
 
-- Gói `.tar.gz` chỉ chứa metadata (cây thư mục, thông tin tệp, parts/message_id). Dữ liệu tệp thật nằm
-  trên Telegram; bản cài mới phải dùng tài khoản Telegram có quyền với các `channel_id` trong gói.
-- Khi xem trước gói, giao diện sẽ báo "Không có quyền truy cập kênh" hoặc "Không có phiên Telegram"
-  nếu thiếu — hãy thêm bot/kênh hoặc đăng nhập Telegram trước khi khôi phục.
-- Nếu gói được xuất **không kèm bí mật** (`include_secrets = false`), cần cấu hình thủ công
-  `tg.uploads.encryption-key` trên bản cài đích để giải mã tệp đã mã hóa.
+- Gói `.tar.gz` chỉ chứa metadata + tham chiếu Telegram; dữ liệu tệp thật nằm trên Telegram.
+- Sau khi khôi phục, nếu thiếu quyền kênh hoặc phiên Telegram, dùng **"Đăng nhập lại Telegram (OTP)"** để làm mới phiên.
+- Nếu gói xuất không kèm bí mật, cần cấu hình lại `tg.uploads.encryption-key` trên bản cài đích để giải mã tệp đã mã hóa.
 
 ---
 
-## 4. Rollback nhanh về bản cũ
-
-Giả sử bản sao lưu trước khi nâng cấp nằm ở `/root/backup-teldrive-<thời-điểm>`:
+## 4. Rollback nhanh
 
 ```sh
-BK=/root/backup-teldrive-YYYYMMDD-HHMM
+BK=/opt/teldrive-backup-YYYYMMDD-HHMM
 
-# 1) Đưa cấu hình và compose về bản cũ
-cp "$BK/docker-compose.yml" /root/teldrive/docker-compose.yml
-cp "$BK/config.toml" /root/teldrive/config.toml
+# 1) Trả cấu hình và compose về bản cũ (nếu đã đổi)
+cp "$BK/docker-compose.yml" /opt/teldrive/docker-compose.yml
+cp "$BK/config.toml" /opt/teldrive/config.toml
 
-# 2) Khôi phục cơ sở dữ liệu về trạng thái trước nâng cấp
+# 2) Khôi phục CSDL về trạng thái trước nâng cấp
 docker stop teldrive
 docker exec -i postgres_db pg_restore -U teldrive -d postgres --clean --if-exists --no-owner < "$BK/postgres.dump"
 
-# 3) Chạy lại image cũ (compose trỏ tới image cũ trong $BK/docker-compose.yml)
-cd /root/teldrive
+# 3) Chạy lại container với image/cấu hình cũ
+cd /opt/teldrive
 docker compose up -d --no-deps teldrive
 docker logs teldrive --tail 30
 ```
-
-Nếu image cũ đã bị xoá khỏi máy, nạp lại từ bản lưu (nếu có `image-*.tar` trong thư mục backup:
-`docker load -i "$BK/image-tuthanika.tar"` rồi làm bước 3). Trong bản cài chuẩn hiện tại, image cũ là
-`ghcr.io/tuthanika/teldrive:latest` (trước đó đã được gắn nhãn backup `teldrive:rollback-20270101-0619`).
-
-> Luôn kiểm tra `docker ps` và `docker logs teldrive --tail 50` sau khi rollback; không đụng tới
-> PostgreSQL bên ngoài (dữ liệu thuộc `postgres_data`) hay các dịch vụ Xray/3x-ui/443.
 
 ---
 
 ## 5. Ghi chú vận hành
 
-- Máy VPS cần hệ điều hành đủ RAM cho Go runtime bình thường (~200–400MB khi chạy); **không** build trên máy.
-- Container `teldrive` chỉ dùng volume `./config.toml` (chỉ đọc) và `./storage.db`; dữ liệu chính nằm ở `postgres_db`.
-- Đổi mật khẩu tạm/đăng xuất khẩn cấp: xoá `teldrive.sessions` + `teldrive.users` (nếu muốn tạo lại quản trị viên
-  qua wizard) hoặc đặt lại `password_hash` bằng bcrypt như trên.
-- Loại bỏ tiếng Anh thừa trong tài liệu gốc chỉ áp dụng cho README này; nhật ký máy chủ vẫn hiển thị tiếng Anh chuẩn.
+- Teldrive là lớp bọc quanh tài khoản Telegram; tuân thủ giới hạn API của Telegram, nếu lạm dụng có thể bị giới hạn/khoá tài khoản.
+- Nên đặt Teldrive sau reverse proxy (Nginx/Caddy/Cloudflare Tunnel) có HTTPS thay vì mở cổng HTTP ra Internet.
+- Không dùng chung cổng `80`/`443` với các dịch vụ khác nếu không có reverse proxy phân luồng theo tên miền.
+- Tài liệu gốc của dự án: https://teldrive-docs.pages.dev
