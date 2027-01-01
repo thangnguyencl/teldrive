@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,11 @@ type authAttempt struct {
 	phoneCodeHash  string
 	session        *api.AuthAttemptSession
 	message        string
+	bootstrap      bool
+	bootstrapUser  string
+	bootstrapPass  string
+	bootstrapName  string
+	consumed       bool
 	mu             sync.RWMutex
 	cancel         context.CancelFunc
 	done           chan struct{}
@@ -49,11 +55,12 @@ type authAttemptCommand struct {
 }
 
 type authAttemptEvent struct {
-	Type          string                  `json:"type"`
-	Token         string                  `json:"token,omitempty"`
-	PhoneCodeHash string                  `json:"phoneCodeHash,omitempty"`
-	Session       *api.AuthAttemptSession `json:"session,omitempty"`
-	Message       string                  `json:"message,omitempty"`
+	Type              string                  `json:"type"`
+	Token             string                  `json:"token,omitempty"`
+	PhoneCodeHash     string                  `json:"phoneCodeHash,omitempty"`
+	Session           *api.AuthAttemptSession `json:"session,omitempty"`
+	Message           string                  `json:"message,omitempty"`
+	BootstrapRequired bool                    `json:"bootstrapRequired,omitempty"`
 }
 
 func newAuthAttemptManager() *authAttemptManager {
@@ -116,6 +123,9 @@ func (a *authAttempt) snapshot() *api.AuthAttempt {
 	if a.message != "" {
 		out.Message.SetTo(a.message)
 	}
+	if a.bootstrap {
+		out.BootstrapRequired.SetTo(true)
+	}
 	return out
 }
 
@@ -172,6 +182,9 @@ func (a *authAttempt) publish(event authAttemptEvent) {
 			}
 			a.session = &session
 		}
+		if event.BootstrapRequired {
+			a.bootstrap = true
+		}
 		a.message = event.Message
 	case "error":
 		a.state = api.AuthAttemptStateFailed
@@ -208,6 +221,19 @@ func (a *authAttempt) close() {
 }
 
 func (a *apiService) AuthCreateAttempt(ctx context.Context, req *api.AuthAttemptCreate) (*api.AuthAttempt, error) {
+	if a.passwordAuthEnabled() {
+		count, err := a.userCount(ctx)
+		if err != nil {
+			return nil, &apiError{err: err}
+		}
+		if count > 0 {
+			return nil, &apiError{code: http.StatusConflict, err: errors.New("password auth required")}
+		}
+		if err := validateBootstrapCredentials(req.UserName.Or(""), req.Password.Or("")); err != nil {
+			return nil, &apiError{code: http.StatusBadRequest, err: err}
+		}
+	}
+
 	attemptID := uuid.NewString()
 	attemptCtx, cancel := context.WithTimeout(context.Background(), authAttemptTTL)
 	dispatcher, loggedIn := a.telegram.NewQRLogin()
@@ -218,6 +244,12 @@ func (a *apiService) AuthCreateAttempt(ctx context.Context, req *api.AuthAttempt
 		return nil, &apiError{err: err}
 	}
 	attempt := newAuthAttempt(attemptID, api.AuthAttemptAuthType(req.AuthType), cancel, tgClient, loggedIn, storage)
+	if a.passwordAuthEnabled() {
+		attempt.bootstrap = true
+		attempt.bootstrapUser = req.UserName.Or("")
+		attempt.bootstrapPass = req.Password.Or("")
+		attempt.bootstrapName = req.Name.Or("")
+	}
 	a.authAttempts.set(attempt)
 	go a.runAuthAttempt(attemptCtx, attempt)
 	if req.AuthType == api.AuthAttemptCreateAuthTypeQr {
@@ -403,7 +435,14 @@ func (a *apiService) completeAuthAttempt(ctx context.Context, attempt *authAttem
 		attempt.publish(authAttemptEvent{Type: "error", Message: err.Error()})
 		return nil
 	}
-	attempt.publish(authAttemptEvent{Type: "success", Message: "success", Session: prepareSession(user, sessionData)})
+	event := authAttemptEvent{Type: "success", Message: "success", Session: prepareSession(user, sessionData)}
+	if a.passwordAuthEnabled() {
+		count, err := a.userCount(ctx)
+		if err == nil && count == 0 {
+			event.BootstrapRequired = true
+		}
+	}
+	attempt.publish(event)
 	a.scheduleAttemptCleanup(attempt.id, time.Minute)
 	return nil
 }

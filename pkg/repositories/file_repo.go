@@ -841,3 +841,20 @@ func (r *JetFileRepository) CountPartsByChannel(ctx context.Context, channelID i
 
 	return count, nil
 }
+
+// ListAllActiveByUser returns every active file and folder owned by the user.
+func (r *JetFileRepository) ListAllActiveByUser(ctx context.Context, userID int64) ([]model.Files, error) {
+	stmt := selectFilesForRead(table.Files).FROM(table.Files).WHERE(
+		table.Files.UserID.EQ(postgres.Int64(userID)).
+			AND(table.Files.Status.EQ(postgres.String("active"))),
+	).ORDER_BY(table.Files.CreatedAt.ASC(), table.Files.ID.ASC())
+
+	var out []model.Files
+	if err := r.db.query(ctx, stmt, &out); err != nil {
+		if errors.Is(err, qrm.ErrNoRows) {
+			return []model.Files{}, nil
+		}
+		return nil, err
+	}
+	return out, nil
+}

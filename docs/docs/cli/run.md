@@ -55,6 +55,7 @@ teldrive run [flags]
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--jwt-allowed-users` | `[]` | List of allowed usernames |
+| `--jwt-password-auth` | `false` | Enable username/password login after a one-time Telegram OTP bootstrap |
 | `--jwt-secret` | `—` | JWT signing secret key |
 | `--jwt-session-time` | `30d` | JWT token validity duration |
 
@@ -118,12 +119,14 @@ teldrive run [flags]
 | `--tg-auto-channel-create` | `true` | Auto Create Channel |
 | `--tg-channel-limit` | `500000` | Channel message limit before auto channel creation |
 | `--tg-device-model` | `Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/116.0` | Device model |
+| `--tg-dial-timeout` | `10s` | Timeout for connecting to Telegram servers |
 | `--tg-enable-logging` | `false` | Enable Telegram client logging (deprecated: use logging.tg.enabled instead) |
 | `--tg-lang-code` | `en` | Language code |
 | `--tg-lang-pack` | `webk` | Language pack |
 | `--tg-mtproxy-addr` | `—` | MTProto proxy address in host:port format |
 | `--tg-mtproxy-secret` | `—` | MTProto proxy secret as hex string |
 | `--tg-ntp` | `false` | Use NTP for time synchronization |
+| `--tg-ntp-server` | `pool.ntp.org` | NTP server address |
 | `--tg-pool-size` | `8` | Session pool size |
 | `--tg-proxy` | `—` | HTTP/SOCKS5 proxy URL |
 | `--tg-rate` | `100` | Rate limit in requests per minute |

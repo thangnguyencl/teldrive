@@ -21,6 +21,7 @@ jobs:
         timeout: 3h
 jwt:
     allowed-users: []
+    password-auth: false
     secret: ""
     session-time: 30d
 log:

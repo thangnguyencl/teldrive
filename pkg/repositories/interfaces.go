@@ -97,10 +97,12 @@ type ShareUpdate struct {
 }
 
 type UserUpdate struct {
-	Name      *string
-	UserName  *string
-	IsPremium *bool
-	UpdatedAt *time.Time
+	Name              *string
+	UserName          *string
+	IsPremium         *bool
+	PasswordHash      *string
+	PasswordChangedAt *time.Time
+	UpdatedAt         *time.Time
 }
 
 // FileRepository defines operations for file persistence
@@ -130,6 +132,7 @@ type FileRepository interface {
 	CreateDirectories(ctx context.Context, userID int64, path string) (*uuid.UUID, error)
 	ListCheckFiles(ctx context.Context, userID, channelID int64, includePending bool) ([]CheckFile, error)
 	CountPartsByChannel(ctx context.Context, channelID int64) (int64, error)
+	ListAllActiveByUser(ctx context.Context, userID int64) ([]model.Files, error)
 }
 
 // SessionRepository defines operations for session persistence
@@ -189,7 +192,10 @@ type BotRepository interface {
 type UserRepository interface {
 	Create(ctx context.Context, user *model.Users) error
 	GetByID(ctx context.Context, userID int64) (*model.Users, error)
+	GetByUserName(ctx context.Context, userName string) (*model.Users, error)
 	Update(ctx context.Context, userID int64, update UserUpdate) error
+	UpdatePassword(ctx context.Context, userID int64, passwordHash string) error
+	Count(ctx context.Context) (int64, error)
 }
 
 // ShareRepository defines operations for file share persistence

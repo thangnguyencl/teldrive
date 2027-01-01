@@ -150,6 +150,7 @@ type JWTConfig struct {
 	Secret       string        `validate:"required" default:"" description:"JWT signing secret key"`
 	SessionTime  time.Duration `default:"30d" description:"JWT token validity duration"`
 	AllowedUsers []string      `default:"" description:"List of allowed usernames"`
+	PasswordAuth bool          `default:"false" description:"Enable username/password login after a one-time Telegram OTP bootstrap"`
 }
 
 type DBPool struct {

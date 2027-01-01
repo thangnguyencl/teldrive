@@ -163,6 +163,8 @@ model AuthAttempt {
   phoneCodeHash?: string;
   session?: AuthAttemptSession;
   message?: string;
+  @doc("True when no users exist yet and this attempt can be used to bootstrap the admin account")
+  bootstrapRequired?: boolean;
 }
 
 model AuthAttemptSession {
@@ -176,6 +178,32 @@ model AuthAttemptSession {
 model AuthAttemptCreate {
   authType: "qr" | "phone";
   phoneNo?: string;
+  @doc("Admin username to create during bootstrap (only used when no users exist)")
+  userName?: string;
+  @doc("Admin password to create during bootstrap")
+  password?: string;
+  @doc("Admin display name to create during bootstrap")
+  name?: string;
+}
+
+@doc("Password authentication availability")
+model AuthPasswordStatus {
+  enabled: boolean;
+  hasUsers: boolean;
+  bootstrapRequired: boolean;
+}
+
+model AuthPasswordLogin {
+  userName: string;
+  password: string;
+}
+
+model AuthPasswordBootstrap {
+  userName: string;
+  password: string;
+  name?: string;
+  @doc("Authenticated Telegram attempt id used to create the admin account")
+  attemptId: string;
 }
 
 model AuthAttemptSendCode {
@@ -268,6 +296,27 @@ interface Auth {
   @summary("Complete password auth")
   @post
   password(@path id: string, @body body: AuthAttemptPassword): NoContentResponse | Error;
+
+  @route("/password/status")
+  @summary("Get password authentication availability")
+  @get
+  passwordStatus(): AuthPasswordStatus | Error;
+
+  @route("/password/login")
+  @summary("Login with username and password")
+  @post
+  passwordLogin(@body body: AuthPasswordLogin): {
+    ...NoContentResponse;
+    @header("Set-Cookie") setCookie: string;
+  } | Error;
+
+  @route("/password/bootstrap")
+  @summary("Create admin account after one-time Telegram bootstrap")
+  @post
+  passwordBootstrap(@body body: AuthPasswordBootstrap): {
+    ...NoContentResponse;
+    @header("Set-Cookie") setCookie: string;
+  } | Error;
 }
 
 @doc("Supported file categories")

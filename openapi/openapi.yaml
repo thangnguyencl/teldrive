@@ -248,6 +248,82 @@ paths:
                 $ref: '#/components/schemas/Error'
       tags:
         - Auth
+  /auth/password/bootstrap:
+    post:
+      x-ogen-raw-response: true
+      operationId: Auth_passwordBootstrap
+      summary: Create admin account after one-time Telegram bootstrap
+      parameters: []
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+          headers:
+            Set-Cookie:
+              required: true
+              schema:
+                type: string
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Auth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthPasswordBootstrap'
+  /auth/password/login:
+    post:
+      x-ogen-raw-response: true
+      operationId: Auth_passwordLogin
+      summary: Login with username and password
+      parameters: []
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+          headers:
+            Set-Cookie:
+              required: true
+              schema:
+                type: string
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Auth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthPasswordLogin'
+  /auth/password/status:
+    get:
+      operationId: Auth_passwordStatus
+      summary: Get password authentication availability
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthPasswordStatus'
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Auth
   /auth/session:
     get:
       operationId: Auth_session
@@ -2139,6 +2215,123 @@ paths:
         - AccessTokenCookieAuth: []
         - XApiKeyHeaderAuth: []
         - SessionHashAuth: []
+  /backup/export:
+    post:
+      x-ogen-raw-response: true
+      operationId: Backup_export
+      summary: Export a backup bundle
+      parameters: []
+      responses:
+        '200':
+          description: The backup bundle as gzip-compressed tar archive
+          headers:
+            Content-Type:
+              required: true
+              schema:
+                type: string
+            Content-Disposition:
+              required: true
+              schema:
+                type: string
+          content:
+            application/gzip:
+              x-ogen-raw-response: true
+              schema:
+                type: string
+                format: binary
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Backup
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BackupExportRequest'
+      security:
+        - BearerAuth: []
+        - AccessTokenCookieAuth: []
+        - XApiKeyHeaderAuth: []
+        - SessionHashAuth: []
+  /backup/import:
+    post:
+      operationId: Backup_import
+      summary: Restore a backup bundle for the current admin user
+      parameters:
+        - name: Content-Type
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupImportReport'
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Backup
+      requestBody:
+        required: true
+        content:
+          '*/*':
+            schema:
+              type: string
+              format: binary
+      security:
+        - BearerAuth: []
+        - AccessTokenCookieAuth: []
+        - XApiKeyHeaderAuth: []
+        - SessionHashAuth: []
+  /backup/preview:
+    post:
+      operationId: Backup_preview
+      summary: Preview a backup bundle before restore
+      parameters:
+        - name: Content-Type
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupPreview'
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Backup
+      requestBody:
+        required: true
+        content:
+          '*/*':
+            schema:
+              type: string
+              format: binary
+      security:
+        - BearerAuth: []
+        - AccessTokenCookieAuth: []
+        - XApiKeyHeaderAuth: []
+        - SessionHashAuth: []
   /version:
     get:
       operationId: Version_version
@@ -2478,6 +2671,133 @@ components:
           items:
             type: string
           description: List of bot tokens
+    BackupExportRequest:
+      type: object
+      properties:
+        include_secrets:
+          type: boolean
+          default: false
+    BackupImportReport:
+      type: object
+      required:
+        - folder_count
+        - file_count
+        - total_size
+        - channel_ids
+        - remapped_user_id
+      properties:
+        folder_count:
+          type: integer
+        file_count:
+          type: integer
+        total_size:
+          type: integer
+          format: int64
+        channel_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+        remapped_user_id:
+          type: integer
+          format: int64
+        source_user_id:
+          type: integer
+          format: int64
+        warnings:
+          type: array
+          items:
+            type: string
+        missing_channels:
+          type: array
+          items:
+            type: integer
+            format: int64
+    BackupPreview:
+      type: object
+      required:
+        - manifest
+        - compatible
+        - folder_count
+        - file_count
+        - total_size
+        - target_user_id
+        - channel_ids
+        - has_telegram_session
+      properties:
+        manifest:
+          $ref: '#/components/schemas/BundleManifest'
+        compatible:
+          type: boolean
+        message:
+          type: string
+        folder_count:
+          type: integer
+        file_count:
+          type: integer
+        total_size:
+          type: integer
+          format: int64
+        source_user_id:
+          type: integer
+          format: int64
+        source_user_name:
+          type: string
+        target_user_id:
+          type: integer
+          format: int64
+        channel_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+        channel_access:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChannelAccess'
+        has_telegram_session:
+          type: boolean
+        warnings:
+          type: array
+          items:
+            type: string
+    BundleManifest:
+      type: object
+      required:
+        - schema_version
+        - exported_at
+        - channel_ids
+        - includes_secrets
+      properties:
+        schema_version:
+          type: integer
+        exported_at:
+          type: string
+          format: date-time
+        channel_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+        app_version:
+          type: string
+        includes_secrets:
+          type: boolean
+    ChannelAccess:
+      type: object
+      required:
+        - channel_id
+        - accessible
+      properties:
+        channel_id:
+          type: integer
+          format: int64
+        channel_name:
+          type: string
+        accessible:
+          type: boolean
+        error:
+          type: string
     ApiVersion:
       type: object
       required:
@@ -2539,6 +2859,9 @@ components:
           $ref: '#/components/schemas/AuthAttemptSession'
         message:
           type: string
+        bootstrapRequired:
+          type: boolean
+          description: True when no users exist yet and this attempt can be used to bootstrap the admin account
     AuthAttemptCreate:
       type: object
       required:
@@ -2551,6 +2874,15 @@ components:
             - phone
         phoneNo:
           type: string
+        userName:
+          type: string
+          description: Admin username to create during bootstrap (only used when no users exist)
+        password:
+          type: string
+          description: Admin password to create during bootstrap
+        name:
+          type: string
+          description: Admin display name to create during bootstrap
     AuthAttemptPassword:
       type: object
       required:
@@ -2598,6 +2930,46 @@ components:
           type: string
         phoneCodeHash:
           type: string
+    AuthPasswordBootstrap:
+      type: object
+      required:
+        - userName
+        - password
+        - attemptId
+      properties:
+        userName:
+          type: string
+        password:
+          type: string
+        name:
+          type: string
+        attemptId:
+          type: string
+          description: Authenticated Telegram attempt id used to create the admin account
+    AuthPasswordLogin:
+      type: object
+      required:
+        - userName
+        - password
+      properties:
+        userName:
+          type: string
+        password:
+          type: string
+    AuthPasswordStatus:
+      type: object
+      description: Password authentication availability
+      required:
+        - enabled
+        - hasUsers
+        - bootstrapRequired
+      properties:
+        enabled:
+          type: boolean
+        hasUsers:
+          type: boolean
+        bootstrapRequired:
+          type: boolean
     Category:
       type: string
       enum:

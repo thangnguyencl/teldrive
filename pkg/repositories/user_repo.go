@@ -69,6 +69,12 @@ func (r *JetUserRepository) Update(ctx context.Context, userID int64, update Use
 	if update.IsPremium != nil {
 		updates = append(updates, table.Users.IsPremium.SET(postgres.Bool(*update.IsPremium)))
 	}
+	if update.PasswordHash != nil {
+		updates = append(updates, table.Users.PasswordHash.SET(postgres.String(*update.PasswordHash)))
+	}
+	if update.PasswordChangedAt != nil {
+		updates = append(updates, table.Users.PasswordChangedAt.SET(postgres.TimestampzT(*update.PasswordChangedAt)))
+	}
 
 	updates = append(updates, table.Users.UpdatedAt.SET(postgres.TimestampzT(time.Now().UTC())))
 
@@ -78,6 +84,55 @@ func (r *JetUserRepository) Update(ctx context.Context, userID int64, update Use
 	err := r.db.exec(ctx, stmt)
 
 	return err
+}
+
+func (r *JetUserRepository) UpdatePassword(ctx context.Context, userID int64, passwordHash string) error {
+	now := time.Now().UTC()
+	stmt := table.Users.
+		UPDATE(table.Users.PasswordHash, table.Users.PasswordChangedAt, table.Users.UpdatedAt).
+		SET(postgres.String(passwordHash), postgres.TimestampzT(now), postgres.TimestampzT(now)).
+		WHERE(table.Users.UserID.EQ(postgres.Int64(userID)))
+
+	tag, err := r.db.execTag(ctx, stmt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+
+	return nil
+}
+
+func (r *JetUserRepository) GetByUserName(ctx context.Context, userName string) (*model.Users, error) {
+	stmt := table.Users.SELECT(table.Users.AllColumns).FROM(table.Users).
+		WHERE(postgres.LOWER(table.Users.UserName).EQ(postgres.LOWER(postgres.String(userName)))).
+		ORDER_BY(table.Users.UserID.ASC()).
+		LIMIT(1)
+
+	var out model.Users
+	if err := r.db.query(ctx, stmt, &out); err != nil {
+		if errors.Is(err, qrm.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+
+		return nil, err
+	}
+
+	return &out, nil
+}
+
+func (r *JetUserRepository) Count(ctx context.Context) (int64, error) {
+	stmt := postgres.SELECT(postgres.COUNT(table.Users.UserID)).FROM(table.Users)
+
+	var row struct {
+		Count int64
+	}
+	if err := r.db.query(ctx, stmt, &row); err != nil {
+		return 0, err
+	}
+
+	return row.Count, nil
 }
 
 func (r *JetUserRepository) Exists(ctx context.Context, userID int64) (bool, error) {

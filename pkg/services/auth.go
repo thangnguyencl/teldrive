@@ -37,6 +37,9 @@ const (
 )
 
 func (a *apiService) AuthLogin(ctx context.Context, session *api.AuthAttemptSession) (*api.AuthLoginNoContent, error) {
+	if a.passwordAuthEnabled() {
+		return nil, &apiError{code: http.StatusConflict, err: errors.New("password auth required")}
+	}
 
 	if !checkUserIsAllowed(a.cnf.JWT.AllowedUsers, session.UserName) {
 		return nil, &apiError{code: http.StatusForbidden, err: errors.New("user not allowed")}
