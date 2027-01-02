@@ -31,7 +31,14 @@ Bản fork này bổ sung đăng nhập bằng tài khoản/mật khẩu, giao d
   - **Tùy chọn "Kèm dump PostgreSQL"** (`include_db_dump = true`): thêm tệp `postgres.dump` (SQL dump đầy đủ do `pg_dump` tạo) vào gói — chứa mọi bảng/cột (kể cả `users.password_hash`, `files.topic_id`, `scan_tasks`, `channels`, `uploads`, `bots`, `kv`, `file_shares`, `events`).
   - **Xem trước và khôi phục**: kiểm tra tương thích `schema_version`, gán lại `user_id` theo quản trị viên đang đăng nhập, nhập thư mục cha trước con trong **một giao dịch cơ sở dữ liệu**, báo cáo số thư mục/tệp cùng danh sách `channel_id` cần quyền truy cập Telegram, cảnh báo nếu thiếu quyền kênh hoặc thiếu phiên Telegram.
   - **Khôi phục kèm DB dump**: nếu gói có `postgres.dump`, có thể chọn nạp lại toàn bộ CSDL bằng `psql` (tùy chọn `X-Restore-DB: 1` trong yêu cầu import) trước khi áp metadata.
-- Điểm cuối: `POST /api/backup/export`, `POST /api/backup/preview`, `POST /api/backup/import`.
+  - **Sao lưu lên kênh Telegram** (`POST /api/backup/channel/send`): bật toggle "Gửi bản sao lưu lên kênh Telegram", chọn kênh trong danh sách **Tài khoản** (hoặc nhập Channel ID riêng). Máy chủ đóng gói rồi upload **trực tiếp bằng phiên MTProto (user session)** của tài khoản đang đăng nhập — không giới hạn 50 MB của Bot API, không upload qua trình duyệt/Cloudflare.
+    - Tên tệp chuẩn hoá: `teldrive-backup_<YYYYMMDD-HHMMSS>_<meta|pgdump>.tar.gz`.
+    - Caption chứa `version`, `created` (UTC), `has_postgres_dump`, `size_bytes`, `sha256`.
+    - Kết quả trả về: kênh (id/tên), `message_id`, tên tệp, dung lượng, `sha256`, caption.
+  - **Tự tìm bản sao lưu mới nhất trên kênh** (`GET /api/backup/channel/latest?channelId=...`): quét lịch sử kênh (100 message gần nhất), lọc tệp có tiền tố `teldrive-backup_`, tải về kiểm tra `sha256` (đối chiếu caption) + `manifest.json`, chọn bản hợp lệ mới nhất; trả về tên tệp, thời gian tạo, dung lượng, có `postgres.dump` hay không, `sha256`, `message_id`.
+  - **Khôi phục từ kênh** (`POST /api/backup/channel/restore`): tải bản sao lưu từ kênh (bản mới nhất hoặc `messageId` chỉ định), kiểm tra `sha256`, chạy cùng luồng xem trước/khôi phục (tùy chọn `restore_db_dump`).
+  - **Cảnh báo bảo mật**: khi gửi kèm `postgres.dump`, gói chứa `password_hash`, session/bot token, `kv`, `events`... — chỉ gửi vào **kênh riêng tư** do bạn quản trị. Gửi lên kênh **từ chối** `include_secrets = true` (không bao giờ đưa `jwt.secret`/`encryption-key` lên Telegram).
+- Điểm cuối: `POST /api/backup/export`, `POST /api/backup/preview`, `POST /api/backup/import`, `POST /api/backup/channel/send`, `GET /api/backup/channel/latest`, `POST /api/backup/channel/restore`.
 
 ### 1.4. Kết nối lại / đăng nhập lại Telegram bằng OTP
 
@@ -244,6 +251,9 @@ Trên giao diện: đăng nhập → My Drive hiển thị danh sách tệp → 
 - **Cài đặt → Sao lưu → "Xuất gói sao lưu (.tar.gz)"**: gói metadata (`manifest.json`, `metadata.json`, `CONFIG_README.txt`).
 - Bật **"Kèm dump cơ sở dữ liệu PostgreSQL (postgres.dump)"** nếu muốn gói có đầy đủ dữ liệu các bảng (kể cả `password_hash`, `topic_id`, `scan_tasks`). Dung lượng gói sẽ lớn hơn và việc xuất mất thêm vài giây (chạy `pg_dump`).
 - Khi khôi phục: tải gói lên, xem trước, bấm **Khôi phục**; nếu gói có `postgres.dump` có thể bật **"Khôi phục kèm DB dump (ghi đè CSDL hiện tại)"**.
+- **Sao lưu lên kênh Telegram**: bật **"Gửi bản sao lưu lên kênh Telegram"**, chọn kênh (lấy từ tab **Tài khoản**) hoặc nhập Channel ID riêng rồi bấm **"Gửi lên kênh Telegram"**. Gói được upload từ máy chủ bằng phiên Telegram (MTProto) và kết quả hiển thị kênh, Message ID, tên tệp, dung lượng, SHA-256.
+- **Khôi phục mới nhất từ kênh**: trong mục Khôi phục, chọn kênh cần quét, bấm **"Tự tìm bản sao lưu mới nhất trên kênh"**; xem trước tên tệp, thời gian, dung lượng, có `postgres.dump`, SHA-256; bấm **"Tải về & khôi phục từ kênh"** và xác nhận.
+- **Bảo mật**: gói kèm `postgres.dump` chứa dữ liệu nhạy cảm (`password_hash`, token bot/session, `kv`...). Chỉ gửi vào **kênh riêng tư** mà chỉ bạn quản trị; cân nhắc bật quyền giới hạn thành viên của kênh. Không bao giờ gửi kèm `jwt.secret` hoặc `encryption-key` lên Telegram (`include_secrets` bị từ chối ở endpoint gửi kênh).
 - Tệp được tham chiếu theo `channel_id` + message id trên Telegram → bản cài đích cần tài khoản Telegram có quyền truy cập các kênh đã liệt kê.
 - Lưu ý phiên bản client: `pg_dump`/`psql` trong image (`postgresql17-client` trên `alpine:3.22`) cần cùng hoặc mới hơn bản chính của PostgreSQL server.
 
