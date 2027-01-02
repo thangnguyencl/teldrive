@@ -579,18 +579,37 @@ func (a *apiService) checkChannelAccess(ctx context.Context, tgSession string, i
 		}
 		return out
 	}
-	for _, id := range ids {
-		access := ChannelAccess{ChannelID: id}
-		channel, err := a.telegram.GetChannelFull(checkCtx, client, id)
-		if err != nil {
-			access.Accessible = false
-			access.Error = err.Error()
-			if checkCtx.Err() != nil {
-				access.Error = "telegram check timed out"
+	// gotd requires all API calls to happen inside client.Run(); calling
+	// GetChannelFull directly on a fresh client blocks in waitSession until the
+	// timeout ("telegram check timed out"). Run once for all ids.
+	results := make(map[int64]ChannelAccess, len(ids))
+	runErr := a.telegram.RunWithAuth(checkCtx, client, "", func(runCtx context.Context) error {
+		for _, id := range ids {
+			access := ChannelAccess{ChannelID: id}
+			channel, gerr := a.telegram.GetChannelFull(runCtx, client, id)
+			if gerr != nil {
+				access.Accessible = false
+				access.Error = gerr.Error()
+			} else {
+				access.Accessible = true
+				access.ChannelName = channel.Title
 			}
-		} else {
-			access.Accessible = true
-			access.ChannelName = channel.Title
+			results[id] = access
+		}
+		return nil
+	})
+	for _, id := range ids {
+		access, ok := results[id]
+		if !ok {
+			access = ChannelAccess{ChannelID: id, Accessible: false}
+			switch {
+			case checkCtx.Err() == context.DeadlineExceeded:
+				access.Error = "telegram check timed out"
+			case runErr != nil:
+				access.Error = runErr.Error()
+			default:
+				access.Error = "telegram client unavailable"
+			}
 		}
 		out = append(out, access)
 	}
