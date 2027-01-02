@@ -19,7 +19,8 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: thangnguyencl/teldrive
+  # Dynamic owner so any fork publishes to its own GHCR namespace.
+  IMAGE_NAME: ${{ github.repository_owner }}/teldrive
 
 jobs:
   build:
