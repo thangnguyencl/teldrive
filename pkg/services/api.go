@@ -38,6 +38,10 @@ type apiService struct {
 	// between the "find latest / preview" step and the confirmed restore, so
 	// the file is not downloaded twice.
 	backupBundles *backupBundleCache
+	// backupJobs tracks async "send backup to Telegram channel" and "restore
+	// from channel" jobs so long operations are polled instead of keeping an
+	// HTTP request open behind Cloudflare Tunnel.
+	backupJobs *backupJobRegistry
 }
 
 type periodicJobRegistry interface {
@@ -108,6 +112,7 @@ func NewApiService(repo *repositories.Repositories,
 		jobs:           jobs,
 		periodicJobs:   periodicJobs,
 		backupBundles:  newBackupBundleCache(),
+		backupJobs:     newBackupJobRegistry(),
 	}
 }
 

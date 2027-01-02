@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tgdrive/teldrive/internal/api"
 	jetmodel "github.com/tgdrive/teldrive/internal/database/jet/gen/model"
 	"github.com/tgdrive/teldrive/internal/database/types"
 	"github.com/tgdrive/teldrive/internal/utils"
@@ -258,5 +260,68 @@ func TestBackupBundleCache(t *testing.T) {
 	c.put(10, 8, data, "sha4")
 	if _, _, ok := c.get(10, 5); ok {
 		t.Fatalf("oldest entry should be evicted")
+	}
+}
+
+func TestNormalizeBackupChannelID(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want int64
+		fail bool
+	}{
+		{3993163254, 3993163254, false},
+		{-1003993163254, 3993163254, false},
+		{1003993163254, 3993163254, false},
+		{-3993163254, 3993163254, false},
+		{0, 0, true},
+	}
+	for _, c := range cases {
+		got, err := normalizeBackupChannelID(c.in)
+		if c.fail {
+			if err == nil {
+				t.Fatalf("normalize(%d): expected error", c.in)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Fatalf("normalize(%d) = %d, %v; want %d", c.in, got, err, c.want)
+		}
+	}
+	for _, raw := range []string{"3993163254", "-1003993163254", " 3993163254 "} {
+		got, err := parseBackupChannelID(raw)
+		if err != nil || got != 3993163254 {
+			t.Fatalf("parse(%q)=%d,%v", raw, got, err)
+		}
+	}
+	if _, err := parseBackupChannelID("abc"); err == nil {
+		t.Fatalf("expected error for invalid id")
+	}
+}
+
+func TestBackupJobRegistry(t *testing.T) {
+	r := newBackupJobRegistry()
+	job := newBackupJob(7, "send", 123)
+	r.add(job)
+	got, ok := r.get(job.id)
+	if !ok || got.userID != 7 {
+		t.Fatalf("job not found")
+	}
+	job.setStage("packaging", 5, "packing")
+	snap := job.snapshot()
+	if snap.Status != "running" || snap.Stage != "packaging" || snap.Progress.Value != 5 {
+		t.Fatalf("unexpected snapshot %+v", snap)
+	}
+	job.finish(&api.BackupChannelSendResult{ChannelID: 123, MessageID: 9, FileName: "x", SHA256: "a"}, nil)
+	snap = job.snapshot()
+	if snap.Status != "done" || snap.Stage != "done" || snap.Send.Value.MessageID != 9 {
+		t.Fatalf("unexpected finished snapshot %+v", snap)
+	}
+
+	job2 := newBackupJob(7, "restore", 123)
+	r.add(job2)
+	job2.fail(502, errors.New("boom"))
+	snap = job2.snapshot()
+	if snap.Status != "failed" || snap.ErrorCode.Value != 502 || snap.Message.Value != "boom" {
+		t.Fatalf("unexpected failed snapshot %+v", snap)
 	}
 }

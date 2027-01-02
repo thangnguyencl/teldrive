@@ -2437,15 +2437,21 @@ paths:
   /backup/channel/send:
     post:
       operationId: Backup_sendToChannel
-      summary: Send a backup bundle to a Telegram channel using the user's MTProto session
+      summary: Start an async job that sends a backup bundle to a Telegram channel using the user's MTProto session
       parameters: []
       responses:
+        '202':
+          description: The backup job was started; poll /backup/channel/jobs/{id}.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupChannelJob'
         '200':
           description: The backup was sent to Telegram.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BackupChannelSendResult'
+                $ref: '#/components/schemas/BackupChannelJob'
         default:
           description: An unexpected error response.
           content:
@@ -2460,6 +2466,36 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/BackupChannelSendRequest'
+      security:
+        - BearerAuth: []
+        - AccessTokenCookieAuth: []
+        - XApiKeyHeaderAuth: []
+        - SessionHashAuth: []
+  /backup/channel/jobs/{id}:
+    get:
+      operationId: Backup_getChannelJob
+      summary: Get the status/result of an async Telegram channel backup/restore job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The job status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupChannelJob'
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Backup
       security:
         - BearerAuth: []
         - AccessTokenCookieAuth: []
@@ -2504,15 +2540,21 @@ paths:
   /backup/channel/restore:
     post:
       operationId: Backup_restoreFromChannel
-      summary: Download the latest (or a specific) backup bundle from a Telegram channel and restore it
+      summary: Start an async job that downloads the latest (or a specific) backup bundle from a Telegram channel and restores it
       parameters: []
       responses:
+        '202':
+          description: The restore job was started; poll /backup/channel/jobs/{id}.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupChannelJob'
         '200':
           description: The restore result.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BackupChannelRestoreResult'
+                $ref: '#/components/schemas/BackupChannelJob'
         default:
           description: An unexpected error response.
           content:
@@ -2961,6 +3003,48 @@ components:
           type: boolean
           default: false
           description: Also append a plain SQL pg_dump of the teldrive database as postgres.dump
+    BackupChannelJob:
+      type: object
+      required:
+        - job_id
+        - kind
+        - status
+        - stage
+      properties:
+        job_id:
+          type: string
+        kind:
+          type: string
+          enum:
+            - send
+            - restore
+        status:
+          type: string
+          enum:
+            - running
+            - done
+            - failed
+        stage:
+          type: string
+          description: Current stage, e.g. packaging, resolving_channel, uploading, searching, downloading, restoring, done, failed
+        progress:
+          type: integer
+          description: Optional 0-100 progress percentage
+        message:
+          type: string
+          description: Human readable status / error message
+        error_code:
+          type: integer
+        channel_id:
+          type: integer
+          format: int64
+        send:
+          $ref: '#/components/schemas/BackupChannelSendResult'
+        restore:
+          $ref: '#/components/schemas/BackupChannelRestoreResult'
+        created_at:
+          type: string
+          format: date-time
     BackupChannelSendRequest:
       type: object
       required:

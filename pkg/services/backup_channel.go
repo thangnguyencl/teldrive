@@ -10,21 +10,23 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gotd/td/telegram/message"
 	"github.com/gotd/td/telegram/message/styling"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
 	"github.com/tgdrive/teldrive/internal/api"
 	"github.com/tgdrive/teldrive/internal/auth"
+	"github.com/tgdrive/teldrive/internal/logging"
 	"github.com/tgdrive/teldrive/internal/tgc"
 	"github.com/tgdrive/teldrive/internal/version"
+	"github.com/tgdrive/teldrive/pkg/types"
 	"go.uber.org/zap"
-
-	"github.com/tgdrive/teldrive/internal/logging"
 )
 
 const (
@@ -35,9 +37,12 @@ const (
 	// when looking for the newest backup bundle.
 	backupChannelScanLimit = 100
 	// backupChannelMaxSize caps the bundle size that can be uploaded/downloaded
-	// through a Telegram channel (2 GiB theoretical bot limit; user MTProto is
-	// larger, but keep a sane guard).
+	// through a Telegram channel.
 	backupChannelMaxSize = 4 << 30
+	// backupJobTTL is how long a finished/failed job result stays pollable.
+	backupJobTTL = time.Hour
+	// backupJobMax keeps the in-memory job registry bounded.
+	backupJobMax = 100
 )
 
 var (
@@ -45,63 +50,187 @@ var (
 	sha256Pattern         = regexp.MustCompile(`(?i)sha256[:=]\s*([0-9a-f]{64})`)
 )
 
-// backupBundleCache keeps a downloaded backup bundle in memory for a short
-// while, keyed by channel+message, so preview and the confirmed restore do
-// not download the file from Telegram twice.
-type backupBundleCache struct {
-	mu      sync.Mutex
-	entries map[string]*backupBundleEntry
+// ---------------------------------------------------------------------------
+// Async job registry
+// ---------------------------------------------------------------------------
+
+// backupJob is the state of an async backup-to-channel send or channel restore.
+type backupJob struct {
+	mu        sync.RWMutex
+	id        string
+	userID    int64
+	kind      api.BackupChannelJobKind
+	status    api.BackupChannelJobStatus
+	stage     string
+	progress  int
+	message   string
+	errorCode int
+	channelID int64
+	send      *api.BackupChannelSendResult
+	restore   *api.BackupChannelRestoreResult
+	createdAt time.Time
+	updatedAt time.Time
 }
 
-type backupBundleEntry struct {
-	data      []byte
-	sha256    string
-	expiresAt time.Time
+func (j *backupJob) setStage(stage string, progress int, msg string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.stage = stage
+	j.progress = progress
+	if msg != "" {
+		j.message = msg
+	}
+	j.updatedAt = time.Now()
 }
 
-func newBackupBundleCache() *backupBundleCache {
-	return &backupBundleCache{entries: make(map[string]*backupBundleEntry)}
+func (j *backupJob) finish(send *api.BackupChannelSendResult, restore *api.BackupChannelRestoreResult) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.status = api.BackupChannelJobStatusDone
+	j.stage = "done"
+	j.progress = 100
+	j.send = send
+	j.restore = restore
+	j.updatedAt = time.Now()
 }
 
-func (c *backupBundleCache) key(channelID int64, messageID int) string {
-	return fmt.Sprintf("%d:%d", channelID, messageID)
+func (j *backupJob) fail(code int, err error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.status = api.BackupChannelJobStatusFailed
+	j.stage = "failed"
+	j.errorCode = code
+	if err != nil {
+		j.message = err.Error()
+	}
+	j.updatedAt = time.Now()
 }
 
-func (c *backupBundleCache) put(channelID int64, messageID int, data []byte, sha string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (j *backupJob) snapshot() *api.BackupChannelJob {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	out := &api.BackupChannelJob{
+		JobID:  j.id,
+		Kind:   j.kind,
+		Status: j.status,
+		Stage:  j.stage,
+		Progress: api.OptInt{
+			Value: j.progress,
+			Set:   true,
+		},
+	}
+	if j.message != "" {
+		out.Message.SetTo(j.message)
+	}
+	if j.errorCode != 0 {
+		out.ErrorCode.SetTo(j.errorCode)
+	}
+	if j.channelID != 0 {
+		out.ChannelID.SetTo(j.channelID)
+	}
+	if j.send != nil {
+		out.Send.SetTo(*j.send)
+	}
+	if j.restore != nil {
+		out.Restore.SetTo(*j.restore)
+	}
+	out.CreatedAt.SetTo(j.createdAt)
+	return out
+}
+
+type backupJobRegistry struct {
+	mu   sync.Mutex
+	jobs map[string]*backupJob
+}
+
+func newBackupJobRegistry() *backupJobRegistry {
+	return &backupJobRegistry{jobs: make(map[string]*backupJob)}
+}
+
+func (r *backupJobRegistry) add(job *backupJob) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	now := time.Now()
-	// drop expired entries and keep the cache bounded (max 3 bundles)
-	for k, e := range c.entries {
-		if now.After(e.expiresAt) {
-			delete(c.entries, k)
+	for id, existing := range r.jobs {
+		if now.Sub(existing.updatedAt) > backupJobTTL {
+			delete(r.jobs, id)
 		}
 	}
-	if len(c.entries) >= 3 {
-		var oldestKey string
-		var oldest time.Time
-		for k, e := range c.entries {
-			if oldestKey == "" || e.expiresAt.Before(oldest) {
-				oldestKey, oldest = k, e.expiresAt
+	if len(r.jobs) >= backupJobMax {
+		var oldestID string
+		var oldestTime time.Time
+		for id, existing := range r.jobs {
+			if oldestID == "" || existing.updatedAt.Before(oldestTime) {
+				oldestID, oldestTime = id, existing.updatedAt
 			}
 		}
-		delete(c.entries, oldestKey)
+		delete(r.jobs, oldestID)
 	}
-	c.entries[c.key(channelID, messageID)] = &backupBundleEntry{data: data, sha256: sha, expiresAt: now.Add(15 * time.Minute)}
+	r.jobs[job.id] = job
 }
 
-func (c *backupBundleCache) get(channelID int64, messageID int) ([]byte, string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[c.key(channelID, messageID)]
-	if !ok || time.Now().After(e.expiresAt) {
-		if ok {
-			delete(c.entries, c.key(channelID, messageID))
-		}
-		return nil, "", false
-	}
-	return e.data, e.sha256, true
+func (r *backupJobRegistry) get(id string) (*backupJob, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	job, ok := r.jobs[id]
+	return job, ok
 }
+
+func newBackupJob(userID int64, kind api.BackupChannelJobKind, channelID int64) *backupJob {
+	now := time.Now()
+	return &backupJob{
+		id:        uuid.NewString(),
+		userID:    userID,
+		kind:      kind,
+		status:    api.BackupChannelJobStatusRunning,
+		stage:     "queued",
+		channelID: channelID,
+		createdAt: now,
+		updatedAt: now,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Channel ID normalization
+// ---------------------------------------------------------------------------
+
+// normalizeBackupChannelID accepts the channel id as stored in Teldrive
+// (e.g. 3993163254) as well as the "supergroup" id used by Telegram clients
+// with the -100 prefix (e.g. -1003993163254) and returns the internal id.
+func normalizeBackupChannelID(id int64) (int64, error) {
+	if id == 0 {
+		return 0, errors.New("channelId is required")
+	}
+	if id < 0 {
+		id = -id
+	}
+	// -100NNNNNNNNNN -> NNNNNNNNNN (remove the 100 prefix / 1e12 offset)
+	if id >= 1_000_000_000_000 {
+		id -= 1_000_000_000_000
+	}
+	if id <= 0 {
+		return 0, fmt.Errorf("invalid channelId")
+	}
+	return id, nil
+}
+
+// parseBackupChannelID accepts a string form from APIs/UI and normalizes it.
+func parseBackupChannelID(raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, errors.New("channelId is required")
+	}
+	raw = strings.TrimPrefix(raw, "-100")
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid channelId %q", raw)
+	}
+	return normalizeBackupChannelID(n)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
 
 func backupKindLabel(includeDBDump bool) string {
 	if includeDBDump {
@@ -153,175 +282,13 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %s", value, units[i])
 }
 
-// backupChannelClient creates a Telegram user (MTProto) client from the
-// signed-in user's session. Using the user session (not a bot/token) allows
-// large uploads without the 50 MB Bot API limit and keeps the bundle on the
-// user's own Telegram account.
-func (a *apiService) backupChannelClient(ctx context.Context) (TelegramClient, error) {
-	jwtUser := auth.JWTUser(ctx)
-	if jwtUser == nil || jwtUser.TgSession == "" {
-		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("Telegram session is not available; re-login with Telegram OTP first")}
+func extractCaptionSHA256(caption string) string {
+	if m := sha256Pattern.FindStringSubmatch(caption); len(m) == 2 {
+		return strings.ToLower(m[1])
 	}
-	client, err := a.telegram.AuthClient(ctx, jwtUser.TgSession, 3)
-	if err != nil {
-		return nil, &apiError{code: http.StatusBadGateway, err: fmt.Errorf("telegram client: %w", err)}
-	}
-	return client, nil
+	return ""
 }
 
-// resolveBackupChannel checks the channel exists and returns its input
-// channel and title.
-func (a *apiService) resolveBackupChannel(ctx context.Context, client TelegramClient, channelID int64) (*tg.InputChannel, string, error) {
-	if channelID == 0 {
-		return nil, "", &apiError{code: http.StatusBadRequest, err: errors.New("channelId is required")}
-	}
-	channel, err := a.telegram.GetChannelFull(ctx, client, channelID)
-	if err != nil {
-		return nil, "", &apiError{code: http.StatusBadRequest, err: fmt.Errorf("channel %d is not accessible: %w", channelID, err)}
-	}
-	return &tg.InputChannel{ChannelID: channel.ID, AccessHash: channel.AccessHash}, channel.Title, nil
-}
-
-// BackupChannelSendToChannel builds a backup bundle and uploads it to a
-// Telegram channel using the signed-in user's MTProto session.
-func (a *apiService) BackupSendToChannel(ctx context.Context, req *api.BackupChannelSendRequest) (*api.BackupChannelSendResult, error) {
-	userID := auth.User(ctx)
-	if userID == 0 {
-		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("not authenticated")}
-	}
-	if req == nil || req.ChannelId == 0 {
-		return nil, &apiError{code: http.StatusBadRequest, err: errors.New("channelId is required")}
-	}
-
-	includeSecrets := req.IncludeSecrets.Or(false)
-	includeDBDump := req.IncludeDbDump.Or(false)
-	// The bundle is generated once; include_secrets is mutually exclusive with
-	// sending to Telegram to avoid leaking the JWT secret/encryption key there.
-	if includeSecrets {
-		return nil, &apiError{code: http.StatusBadRequest, err: errors.New("include_secrets cannot be used when sending to a Telegram channel")}
-	}
-
-	logger := logging.Component("BACKUP").With(zap.Int64("user_id", userID), zap.Int64("channel_id", req.ChannelId), zap.Bool("include_db_dump", includeDBDump))
-	logger.Info("backup.channel_send_started")
-
-	bundle, err := a.BackupExportWithOptions(ctx, false, includeDBDump)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(bundle)) > backupChannelMaxSize {
-		return nil, &apiError{code: http.StatusRequestEntityTooLarge, err: fmt.Errorf("backup bundle too large: %d bytes", len(bundle))}
-	}
-
-	client, err := a.backupChannelClient(ctx)
-	if err != nil {
-		return nil, err
-	}
-	inputChannel, channelName, err := a.resolveBackupChannel(ctx, client, req.ChannelId)
-	if err != nil {
-		return nil, err
-	}
-
-	now := time.Now().UTC()
-	fileName := buildBackupFileName(now, includeDBDump)
-	sha := backupBundleSHA256(bundle)
-	caption := buildBackupCaption(includeDBDump, now, int64(len(bundle)), sha, req.Caption.Or(""))
-
-	// Detach from the HTTP request context: the upload happens server-side
-	// and must not be aborted if the browser/proxy (Cloudflare Tunnel) drops
-	// the connection while a large bundle is still being uploaded.
-	var messageID int
-	uploadBase := context.WithoutCancel(ctx)
-	err = a.telegram.RunWithAuth(uploadBase, client, "", func(runCtx context.Context) error {
-		uploadCtx, cancel := context.WithTimeout(runCtx, 30*time.Minute)
-		defer cancel()
-
-		u := uploader.NewUploader(client.API()).WithThreads(4).WithPartSize(512 * 1024)
-		upload, err := u.Upload(uploadCtx, uploader.NewUpload(fileName, bytes.NewReader(bundle), int64(len(bundle))))
-		if err != nil {
-			return fmt.Errorf("upload backup bundle: %w", err)
-		}
-
-		document := message.UploadedDocument(upload, styling.Plain(caption)).
-			Filename(fileName).
-			MIME("application/gzip").
-			ForceFile(true)
-		sender := message.NewSender(client.API())
-		target := sender.To(&tg.InputPeerChannel{ChannelID: inputChannel.ChannelID, AccessHash: inputChannel.AccessHash})
-
-		res, err := target.Media(uploadCtx, document)
-		if err != nil {
-			return fmt.Errorf("send backup bundle to channel: %w", err)
-		}
-		updates, ok := res.(*tg.Updates)
-		if !ok {
-			return fmt.Errorf("unexpected send response %T", res)
-		}
-		for _, update := range updates.Updates {
-			channelMsg, ok := update.(*tg.UpdateNewChannelMessage)
-			if !ok {
-				continue
-			}
-			msg, ok := channelMsg.Message.AsNotEmpty()
-			if !ok {
-				continue
-			}
-			if tgMessage, ok := msg.(*tg.Message); ok {
-				messageID = tgMessage.ID
-				break
-			}
-		}
-		if messageID == 0 {
-			return errors.New("backup message not found in send response")
-		}
-		return nil
-	})
-	if err != nil {
-		logger.Error("backup.channel_send_failed", zap.Error(err))
-		return nil, &apiError{code: http.StatusBadGateway, err: err}
-	}
-
-	// Remember the last backup channel for a user in the in-memory cache so the
-	// UI can default to it next time (best-effort).
-	_ = a.cache.Set(ctx, backupChannelCacheKey(userID), req.ChannelId, 0)
-
-	logger.Info("backup.channel_send_done",
-		zap.String("file_name", fileName),
-		zap.Int("message_id", messageID),
-		zap.String("sha256", sha),
-		zap.Int64("size", int64(len(bundle))))
-
-	result := &api.BackupChannelSendResult{
-		ChannelID: req.ChannelId,
-		MessageID: messageID,
-		FileName:  fileName,
-		Size:      int64(len(bundle)),
-		SHA256:    sha,
-		Caption:   caption,
-	}
-	if channelName != "" {
-		result.ChannelName.SetTo(channelName)
-	}
-	if includeDBDump {
-		result.HasDbDump.SetTo(true)
-	}
-	return result, nil
-}
-
-func backupChannelCacheKey(userID int64) string {
-	return fmt.Sprintf("backup:lastchannel:%d", userID)
-}
-
-// backupChannelDocInfo describes one teldrive backup document found in a channel.
-type backupChannelDocInfo struct {
-	MessageID int
-	Document  *tg.Document
-	FileName  string
-	Caption   string
-	Date      time.Time
-}
-
-// isBackupFileName reports whether a Telegram document name matches the
-// teldrive backup naming convention.
 func isBackupFileName(name string) bool {
 	base := name
 	if i := strings.LastIndex(base, "/"); i >= 0 {
@@ -339,6 +306,118 @@ func documentFileName(doc *tg.Document) string {
 	return ""
 }
 
+// backupBundleCache keeps a downloaded backup bundle in memory for a short
+// while, keyed by channel+message, so preview and the confirmed restore do
+// not download the file from Telegram twice.
+type backupBundleCache struct {
+	mu      sync.Mutex
+	entries map[string]*backupBundleEntry
+}
+
+type backupBundleEntry struct {
+	data      []byte
+	sha256    string
+	expiresAt time.Time
+}
+
+func newBackupBundleCache() *backupBundleCache {
+	return &backupBundleCache{entries: make(map[string]*backupBundleEntry)}
+}
+
+func (c *backupBundleCache) key(channelID int64, messageID int) string {
+	return fmt.Sprintf("%d:%d", channelID, messageID)
+}
+
+func (c *backupBundleCache) put(channelID int64, messageID int, data []byte, sha string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	for k, e := range c.entries {
+		if now.After(e.expiresAt) {
+			delete(c.entries, k)
+		}
+	}
+	if len(c.entries) >= 3 {
+		var oldestKey string
+		var oldest time.Time
+		for k, e := range c.entries {
+			if oldestKey == "" || e.expiresAt.Before(oldest) {
+				oldestKey, oldest = k, e.expiresAt
+			}
+		}
+		delete(c.entries, oldestKey)
+	}
+	c.entries[c.key(channelID, messageID)] = &backupBundleEntry{data: data, sha256: sha, expiresAt: now.Add(15 * time.Minute)}
+}
+
+func (c *backupBundleCache) get(channelID int64, messageID int) ([]byte, string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[c.key(channelID, messageID)]
+	if !ok || time.Now().After(e.expiresAt) {
+		if ok {
+			delete(c.entries, c.key(channelID, messageID))
+		}
+		return nil, "", false
+	}
+	return e.data, e.sha256, true
+}
+
+func backupChannelCacheKey(userID int64) string {
+	return fmt.Sprintf("backup:lastchannel:%d", userID)
+}
+
+// ---------------------------------------------------------------------------
+// Telegram helpers
+// ---------------------------------------------------------------------------
+
+// backupChannelClient creates a Telegram user (MTProto) client from the
+// stored Telegram session string. Using the user session (not a bot token)
+// allows large uploads without the 50 MB Bot API limit.
+func (a *apiService) backupChannelClient(tgSession string) (TelegramClient, error) {
+	if strings.TrimSpace(tgSession) == "" {
+		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("Telegram session is not available; re-login with Telegram OTP first")}
+	}
+	client, err := a.telegram.AuthClient(context.Background(), tgSession, 3)
+	if err != nil {
+		return nil, &apiError{code: http.StatusBadGateway, err: fmt.Errorf("telegram client: %w", err)}
+	}
+	return client, nil
+}
+
+// resolveBackupChannel checks the channel exists and returns its input
+// channel and title. The Telegram call must run inside client.Run()
+// (RunWithAuth), otherwise gotd blocks waiting for the session and fails with
+// "waitSession: context canceled" when the request is aborted.
+func (a *apiService) resolveBackupChannel(ctx context.Context, client TelegramClient, channelID int64) (input *tg.InputChannel, title string, err error) {
+	norm, nerr := normalizeBackupChannelID(channelID)
+	if nerr != nil {
+		return nil, "", &apiError{code: http.StatusBadRequest, err: nerr}
+	}
+	runErr := a.telegram.RunWithAuth(ctx, client, "", func(runCtx context.Context) error {
+		callCtx, cancel := context.WithTimeout(runCtx, 30*time.Second)
+		defer cancel()
+		channel, gerr := a.telegram.GetChannelFull(callCtx, client, norm)
+		if gerr != nil {
+			if callCtx.Err() == context.DeadlineExceeded {
+				return &apiError{code: http.StatusGatewayTimeout, err: fmt.Errorf("telegram channel lookup timed out for %d", norm)}
+			}
+			return &apiError{code: http.StatusBadGateway, err: fmt.Errorf("channel %d is not accessible: %w", norm, gerr)}
+		}
+		input = &tg.InputChannel{ChannelID: channel.ID, AccessHash: channel.AccessHash}
+		title = channel.Title
+		return nil
+	})
+	if runErr != nil {
+		var apiErr *apiError
+		if errors.As(runErr, &apiErr) {
+			return nil, "", apiErr
+		}
+		return nil, "", &apiError{code: http.StatusBadGateway, err: fmt.Errorf("resolve channel %d: %w", norm, runErr)}
+	}
+	return input, title, nil
+}
+
 // findBackupMessages scans recent channel history and returns backup bundles,
 // newest first (by message id, which grows over time in a channel).
 func (a *apiService) findBackupMessages(ctx context.Context, client TelegramClient, input *tg.InputChannel, limit int) ([]backupChannelDocInfo, error) {
@@ -348,13 +427,12 @@ func (a *apiService) findBackupMessages(ctx context.Context, client TelegramClie
 	peer := &tg.InputPeerChannel{ChannelID: input.ChannelID, AccessHash: input.AccessHash}
 	var out []backupChannelDocInfo
 	var err error
-	runErr := a.telegram.RunWithAuth(context.WithoutCancel(ctx), client, "", func(runCtx context.Context) error {
+	runErr := a.telegram.RunWithAuth(ctx, client, "", func(runCtx context.Context) error {
 		scanCtx, cancel := context.WithTimeout(runCtx, 30*time.Second)
 		defer cancel()
 		res, reqErr := client.API().MessagesGetHistory(scanCtx, &tg.MessagesGetHistoryRequest{
 			Peer:  peer,
 			Limit: limit,
-			// Search all messages up to the newest one; offset_id=0 starts from the top.
 		})
 		if reqErr != nil {
 			return fmt.Errorf("scan channel history: %w", reqErr)
@@ -405,119 +483,14 @@ func (a *apiService) findBackupMessages(ctx context.Context, client TelegramClie
 	return out, nil
 }
 
-// extractCaptionSHA256 pulls the sha256 value from a backup caption.
-func extractCaptionSHA256(caption string) string {
-	if m := sha256Pattern.FindStringSubmatch(caption); len(m) == 2 {
-		return strings.ToLower(m[1])
-	}
-	return ""
+// backupChannelDocInfo describes one teldrive backup document found in a channel.
+type backupChannelDocInfo struct {
+	MessageID int
+	Document  *tg.Document
+	FileName  string
+	Caption   string
+	Date      time.Time
 }
-
-// BackupFindLatestOnChannel scans a channel and returns the newest valid
-// backup bundle with its metadata (name, date, size, has postgres.dump, sha256).
-func (a *apiService) BackupFindLatestOnChannel(ctx context.Context, params api.BackupFindLatestOnChannelParams) (*api.BackupChannelLatest, error) {
-	userID := auth.User(ctx)
-	if userID == 0 {
-		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("not authenticated")}
-	}
-	if params.ChannelId == 0 {
-		return nil, &apiError{code: http.StatusBadRequest, err: errors.New("channelId is required")}
-	}
-	client, err := a.backupChannelClient(ctx)
-	if err != nil {
-		return nil, err
-	}
-	inputChannel, channelName, err := a.resolveBackupChannel(ctx, client, params.ChannelId)
-	if err != nil {
-		return nil, err
-	}
-	limit := backupChannelScanLimit
-	if v, ok := params.Limit.Get(); ok && v > 0 {
-		limit = v
-	}
-	docs, err := a.findBackupMessages(ctx, client, inputChannel, limit)
-	if err != nil {
-		return nil, &apiError{code: http.StatusBadGateway, err: err}
-	}
-	// Remember the channel as last used for this user (best-effort).
-	_ = a.cache.Set(ctx, backupChannelCacheKey(userID), params.ChannelId, 0)
-
-	notFound := func(msg string) *api.BackupChannelLatest {
-		out := &api.BackupChannelLatest{
-			Found:     false,
-			ChannelID: api.NewOptInt64(params.ChannelId),
-		}
-		if msg != "" {
-			out.Message.SetTo(msg)
-		}
-		if channelName != "" {
-			out.ChannelName.SetTo(channelName)
-		}
-		return out
-	}
-
-	logger := logging.Component("BACKUP").With(zap.Int64("user_id", userID), zap.Int64("channel_id", params.ChannelId))
-	var lastErr string
-	// Newest first: try each candidate until one is a valid bundle
-	// (sha256 matches its caption when present, manifest.json parses).
-	for i := range docs {
-		d := &docs[i]
-		if !backupFileNamePattern.MatchString(d.FileName) {
-			continue
-		}
-		if d.Document.Size > backupChannelMaxSize {
-			lastErr = fmt.Sprintf("%s: file too large (%d bytes)", d.FileName, d.Document.Size)
-			continue
-		}
-		bundle, sha, ok := a.backupBundles.get(params.ChannelId, d.MessageID)
-		if !ok {
-			bundle, err = a.downloadBackupDocument(ctx, client, d.Document, logger)
-			if err != nil {
-				lastErr = fmt.Sprintf("%s: download failed: %v", d.FileName, err)
-				continue
-			}
-			sha = backupBundleSHA256(bundle)
-			if expected := extractCaptionSHA256(d.Caption); expected != "" && expected != sha {
-				lastErr = fmt.Sprintf("%s: sha256 mismatch (caption %s, actual %s)", d.FileName, expected, sha)
-				continue
-			}
-			preview, perr := a.BackupPreviewFromReader(ctx, bytes.NewReader(bundle))
-			if perr != nil || !preview.Compatible {
-				lastErr = fmt.Sprintf("%s: invalid bundle: %v", d.FileName, perr)
-				continue
-			}
-			a.backupBundles.put(params.ChannelId, d.MessageID, bundle, sha)
-		}
-
-		out := &api.BackupChannelLatest{
-			Found:     true,
-			ChannelID: api.NewOptInt64(params.ChannelId),
-			MessageID: api.NewOptInt(d.MessageID),
-			FileName:  api.NewOptString(d.FileName),
-			FileSize:  api.NewOptInt64(d.Document.Size),
-			CreatedAt: api.NewOptDateTime(d.Date),
-			SHA256:    api.NewOptString(sha),
-		}
-		if channelName != "" {
-			out.ChannelName.SetTo(channelName)
-		}
-		out.HasDbDump.SetTo(strings.Contains(d.FileName, "_pgdump"))
-		if d.Caption != "" {
-			out.Caption.SetTo(d.Caption)
-		}
-		return out, nil
-	}
-	if len(docs) == 0 {
-		return notFound(channelNotBackupMessage), nil
-	}
-	msg := channelNotBackupMessage
-	if lastErr != "" {
-		msg = "Không tìm thấy bản sao lưu hợp lệ: " + lastErr
-	}
-	return notFound(msg), nil
-}
-
-var channelNotBackupMessage = "Không tìm thấy bản sao lưu teldrive-backup_* trong lịch sử kênh."
 
 // downloadBackupDocument downloads a backup document from Telegram into memory.
 func (a *apiService) downloadBackupDocument(ctx context.Context, client TelegramClient, doc *tg.Document, logger *zap.Logger) ([]byte, error) {
@@ -528,7 +501,7 @@ func (a *apiService) downloadBackupDocument(ctx context.Context, client Telegram
 		return nil, fmt.Errorf("backup file too large: %d bytes", doc.Size)
 	}
 	var data []byte
-	err := a.telegram.RunWithAuth(context.WithoutCancel(ctx), client, "", func(runCtx context.Context) error {
+	err := a.telegram.RunWithAuth(ctx, client, "", func(runCtx context.Context) error {
 		dlCtx, cancel := context.WithTimeout(runCtx, 30*time.Minute)
 		defer cancel()
 		location := doc.AsInputDocumentFileLocation()
@@ -561,10 +534,16 @@ func (a *apiService) downloadBackupDocument(ctx context.Context, client Telegram
 	return data, nil
 }
 
-// BackupRestoreFromChannel downloads a backup bundle from a Telegram channel
-// (latest by default or a specific message id), verifies sha256 when present
-// and restores it using the same logic as manual import.
-func (a *apiService) BackupRestoreFromChannel(ctx context.Context, req *api.BackupChannelRestoreRequest) (*api.BackupChannelRestoreResult, error) {
+// ---------------------------------------------------------------------------
+// Send to channel (async job)
+// ---------------------------------------------------------------------------
+
+// BackupSendToChannel starts an async job that builds the backup bundle and
+// uploads it to a Telegram channel with the user's MTProto session. It
+// returns immediately with a job id; the client polls BackupGetChannelJob so
+// long pg_dump + upload phases are never cut by a Cloudflare Tunnel / proxy
+// request timeout.
+func (a *apiService) BackupSendToChannel(ctx context.Context, req *api.BackupChannelSendRequest) (api.BackupSendToChannelRes, error) {
 	userID := auth.User(ctx)
 	if userID == 0 {
 		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("not authenticated")}
@@ -572,29 +551,359 @@ func (a *apiService) BackupRestoreFromChannel(ctx context.Context, req *api.Back
 	if req == nil || req.ChannelId == 0 {
 		return nil, &apiError{code: http.StatusBadRequest, err: errors.New("channelId is required")}
 	}
-	logger := logging.Component("BACKUP").With(zap.Int64("user_id", userID), zap.Int64("channel_id", req.ChannelId))
-	client, err := a.backupChannelClient(ctx)
+	includeSecrets := req.IncludeSecrets.Or(false)
+	includeDBDump := req.IncludeDbDump.Or(false)
+	if includeSecrets {
+		return nil, &apiError{code: http.StatusBadRequest, err: errors.New("include_secrets cannot be used when sending to a Telegram channel")}
+	}
+	channelID, err := normalizeBackupChannelID(req.ChannelId)
+	if err != nil {
+		return nil, &apiError{code: http.StatusBadRequest, err: err}
+	}
+	jwtUser := auth.JWTUser(ctx)
+	if jwtUser == nil || strings.TrimSpace(jwtUser.TgSession) == "" {
+		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("Telegram session is not available; re-login with Telegram OTP first")}
+	}
+	tgSession := jwtUser.TgSession
+
+	job := newBackupJob(userID, api.BackupChannelJobKindSend, channelID)
+	a.backupJobs.add(job)
+
+	extraCaption := req.Caption.Or("")
+	go a.runSendBackupJob(job, userID, tgSession, channelID, includeDBDump, extraCaption)
+
+	return &api.BackupSendToChannelAccepted{JobID: job.id, Kind: job.kind, Status: job.status, Stage: job.stage, ChannelID: api.NewOptInt64(channelID), CreatedAt: api.NewOptDateTime(job.createdAt)}, nil
+}
+
+func (a *apiService) runSendBackupJob(job *backupJob, userID int64, tgSession string, channelID int64, includeDBDump bool, extraCaption string) {
+	logger := logging.Component("BACKUP").With(
+		zap.String("job_id", job.id),
+		zap.Int64("user_id", userID),
+		zap.Int64("channel_id", channelID),
+		zap.Bool("include_db_dump", includeDBDump),
+	)
+	logger.Info("backup.channel_send_started")
+	// Background work must not be tied to any HTTP request context.
+	bg := context.Background()
+
+	job.setStage("packaging", 5, "Đang đóng gói bản sao lưu…")
+
+	// Packaging (pg_dump can take a while) is done with a context as the
+	// signed-in user (needed by BackupExportWithOptions -> auth.User).
+	userCtx := auth.WithUser(bg, userID, tgSession)
+	bundle, err := a.BackupExportWithOptions(userCtx, false, includeDBDump)
+	if err != nil {
+		logger.Error("backup.channel_send_failed", zap.String("stage", "packaging"), zap.Error(err))
+		job.fail(errorCodeOf(err, http.StatusInternalServerError), fmt.Errorf("đóng gói: %w", err))
+		return
+	}
+	if int64(len(bundle)) > backupChannelMaxSize {
+		job.fail(http.StatusRequestEntityTooLarge, fmt.Errorf("backup bundle too large: %d bytes", len(bundle)))
+		return
+	}
+
+	now := time.Now().UTC()
+	fileName := buildBackupFileName(now, includeDBDump)
+	sha := backupBundleSHA256(bundle)
+	caption := buildBackupCaption(includeDBDump, now, int64(len(bundle)), sha, extraCaption)
+	logger = logger.With(zap.String("file_name", fileName), zap.Int64("size", int64(len(bundle))), zap.String("sha256", sha))
+
+	job.setStage("resolving_channel", 25, "Đang kiểm tra kênh Telegram…")
+	jobLogger := logger
+	client, err := a.backupChannelClient(tgSession)
+	if err != nil {
+		logger.Error("backup.channel_send_failed", zap.String("stage", "client"), zap.Error(err))
+		job.fail(errorCodeOf(err, http.StatusBadGateway), err)
+		return
+	}
+	inputChannel, channelName, err := a.resolveBackupChannel(bg, client, channelID)
+	if err != nil {
+		logger.Error("backup.channel_send_failed", zap.String("stage", "resolve_channel"), zap.Error(err))
+		job.fail(errorCodeOf(err, http.StatusBadGateway), err)
+		return
+	}
+	channelID = inputChannel.ChannelID
+
+	job.setStage("uploading", 40, fmt.Sprintf("Đang tải lên kênh Telegram (%s)…", channelName))
+	var messageID int
+	err = a.telegram.RunWithAuth(bg, client, "", func(runCtx context.Context) error {
+		uploadCtx, cancel := context.WithTimeout(runCtx, 30*time.Minute)
+		defer cancel()
+
+		u := uploader.NewUploader(client.API()).WithThreads(4).WithPartSize(512 * 1024)
+		upload, err := u.Upload(uploadCtx, uploader.NewUpload(fileName, bytes.NewReader(bundle), int64(len(bundle))))
+		if err != nil {
+			return fmt.Errorf("upload backup bundle: %w", err)
+		}
+		job.setStage("uploading", 80, "Đang gửi bản sao lưu lên kênh…")
+
+		document := message.UploadedDocument(upload, styling.Plain(caption)).
+			Filename(fileName).
+			MIME("application/gzip").
+			ForceFile(true)
+		sender := message.NewSender(client.API())
+		target := sender.To(&tg.InputPeerChannel{ChannelID: inputChannel.ChannelID, AccessHash: inputChannel.AccessHash})
+
+		res, err := target.Media(uploadCtx, document)
+		if err != nil {
+			return fmt.Errorf("send backup bundle to channel: %w", err)
+		}
+		updates, ok := res.(*tg.Updates)
+		if !ok {
+			return fmt.Errorf("unexpected send response %T", res)
+		}
+		for _, update := range updates.Updates {
+			channelMsg, ok := update.(*tg.UpdateNewChannelMessage)
+			if !ok {
+				continue
+			}
+			msg, ok := channelMsg.Message.AsNotEmpty()
+			if !ok {
+				continue
+			}
+			if tgMessage, ok := msg.(*tg.Message); ok {
+				messageID = tgMessage.ID
+				break
+			}
+		}
+		if messageID == 0 {
+			return errors.New("backup message not found in send response")
+		}
+		return nil
+	})
+	if err != nil {
+		jobLogger.Error("backup.channel_send_failed", zap.String("stage", "upload"), zap.Error(err))
+		job.fail(http.StatusBadGateway, err)
+		return
+	}
+
+	_ = a.cache.Set(bg, backupChannelCacheKey(userID), channelID, 0)
+
+	result := &api.BackupChannelSendResult{
+		ChannelID: channelID,
+		MessageID: messageID,
+		FileName:  fileName,
+		Size:      int64(len(bundle)),
+		SHA256:    sha,
+		Caption:   caption,
+	}
+	if channelName != "" {
+		result.ChannelName.SetTo(channelName)
+	}
+	if includeDBDump {
+		result.HasDbDump.SetTo(true)
+	}
+	job.finish(result, nil)
+	jobLogger.Info("backup.channel_send_done", zap.Int("message_id", messageID))
+}
+
+func errorCodeOf(err error, fallback int) int {
+	var apiErr *apiError
+	if errors.As(err, &apiErr) && apiErr.code != 0 {
+		return apiErr.code
+	}
+	return fallback
+}
+
+// BackupGetChannelJob returns the current state of a send/restore job owned by
+// the signed-in user.
+func (a *apiService) BackupGetChannelJob(ctx context.Context, params api.BackupGetChannelJobParams) (*api.BackupChannelJob, error) {
+	userID := auth.User(ctx)
+	if userID == 0 {
+		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("not authenticated")}
+	}
+	job, ok := a.backupJobs.get(params.ID)
+	if !ok || job.userID != userID {
+		return nil, &apiError{code: http.StatusNotFound, err: errors.New("job not found")}
+	}
+	return job.snapshot(), nil
+}
+
+// ---------------------------------------------------------------------------
+// Find latest on channel
+// ---------------------------------------------------------------------------
+
+// BackupFindLatestOnChannel scans a channel and returns the newest valid
+// backup bundle with its metadata.
+func (a *apiService) BackupFindLatestOnChannel(ctx context.Context, params api.BackupFindLatestOnChannelParams) (*api.BackupChannelLatest, error) {
+	userID := auth.User(ctx)
+	if userID == 0 {
+		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("not authenticated")}
+	}
+	channelID, err := normalizeBackupChannelID(params.ChannelId)
+	if err != nil {
+		return nil, &apiError{code: http.StatusBadRequest, err: err}
+	}
+	jwtUser := auth.JWTUser(ctx)
+	if jwtUser == nil || strings.TrimSpace(jwtUser.TgSession) == "" {
+		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("Telegram session is not available; re-login with Telegram OTP first")}
+	}
+	client, err := a.backupChannelClient(jwtUser.TgSession)
 	if err != nil {
 		return nil, err
 	}
-	inputChannel, channelName, err := a.resolveBackupChannel(ctx, client, req.ChannelId)
+	scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	inputChannel, channelName, err := a.resolveBackupChannel(scanCtx, client, channelID)
 	if err != nil {
 		return nil, err
 	}
-	docs, err := a.findBackupMessages(ctx, client, inputChannel, backupChannelScanLimit)
+	channelID = inputChannel.ChannelID
+	limit := backupChannelScanLimit
+	if v, ok := params.Limit.Get(); ok && v > 0 {
+		limit = v
+	}
+	docs, err := a.findBackupMessages(scanCtx, client, inputChannel, limit)
 	if err != nil {
 		return nil, &apiError{code: http.StatusBadGateway, err: err}
 	}
+	_ = a.cache.Set(scanCtx, backupChannelCacheKey(userID), channelID, 0)
+
+	notFound := func(msg string) *api.BackupChannelLatest {
+		out := &api.BackupChannelLatest{
+			Found:     false,
+			ChannelID: api.NewOptInt64(channelID),
+		}
+		if msg != "" {
+			out.Message.SetTo(msg)
+		}
+		if channelName != "" {
+			out.ChannelName.SetTo(channelName)
+		}
+		return out
+	}
+
+	logger := logging.Component("BACKUP").With(zap.Int64("user_id", userID), zap.Int64("channel_id", channelID))
+	var lastErr string
+	for i := range docs {
+		d := &docs[i]
+		if !backupFileNamePattern.MatchString(d.FileName) {
+			continue
+		}
+		if d.Document.Size > backupChannelMaxSize {
+			lastErr = fmt.Sprintf("%s: file too large (%d bytes)", d.FileName, d.Document.Size)
+			continue
+		}
+		bundle, sha, ok := a.backupBundles.get(channelID, d.MessageID)
+		if !ok {
+			bundle, err = a.downloadBackupDocument(scanCtx, client, d.Document, logger)
+			if err != nil {
+				lastErr = fmt.Sprintf("%s: download failed: %v", d.FileName, err)
+				continue
+			}
+			sha = backupBundleSHA256(bundle)
+			if expected := extractCaptionSHA256(d.Caption); expected != "" && expected != sha {
+				lastErr = fmt.Sprintf("%s: sha256 mismatch (caption %s, actual %s)", d.FileName, expected, sha)
+				continue
+			}
+			preview, perr := a.BackupPreviewFromReader(scanCtx, bytes.NewReader(bundle))
+			if perr != nil || !preview.Compatible {
+				lastErr = fmt.Sprintf("%s: invalid bundle: %v", d.FileName, perr)
+				continue
+			}
+			a.backupBundles.put(channelID, d.MessageID, bundle, sha)
+		}
+
+		out := &api.BackupChannelLatest{
+			Found:     true,
+			ChannelID: api.NewOptInt64(channelID),
+			MessageID: api.NewOptInt(d.MessageID),
+			FileName:  api.NewOptString(d.FileName),
+			FileSize:  api.NewOptInt64(d.Document.Size),
+			CreatedAt: api.NewOptDateTime(d.Date),
+			SHA256:    api.NewOptString(sha),
+		}
+		if channelName != "" {
+			out.ChannelName.SetTo(channelName)
+		}
+		out.HasDbDump.SetTo(strings.Contains(d.FileName, "_pgdump"))
+		if d.Caption != "" {
+			out.Caption.SetTo(d.Caption)
+		}
+		return out, nil
+	}
+	if len(docs) == 0 {
+		return notFound(channelNotBackupMessage), nil
+	}
+	msg := channelNotBackupMessage
+	if lastErr != "" {
+		msg = "Không tìm thấy bản sao lưu hợp lệ: " + lastErr
+	}
+	return notFound(msg), nil
+}
+
+var channelNotBackupMessage = "Không tìm thấy bản sao lưu teldrive-backup_* trong lịch sử kênh."
+
+// ---------------------------------------------------------------------------
+// Restore from channel (async job)
+// ---------------------------------------------------------------------------
+
+// BackupRestoreFromChannel starts an async job that downloads the latest (or
+// a specific) backup bundle from a Telegram channel and restores it.
+func (a *apiService) BackupRestoreFromChannel(ctx context.Context, req *api.BackupChannelRestoreRequest) (api.BackupRestoreFromChannelRes, error) {
+	userID := auth.User(ctx)
+	if userID == 0 {
+		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("not authenticated")}
+	}
+	if req == nil || req.ChannelId == 0 {
+		return nil, &apiError{code: http.StatusBadRequest, err: errors.New("channelId is required")}
+	}
+	channelID, err := normalizeBackupChannelID(req.ChannelId)
+	if err != nil {
+		return nil, &apiError{code: http.StatusBadRequest, err: err}
+	}
+	jwtUser := auth.JWTUser(ctx)
+	if jwtUser == nil || strings.TrimSpace(jwtUser.TgSession) == "" {
+		return nil, &apiError{code: http.StatusUnauthorized, err: errors.New("Telegram session is not available; re-login with Telegram OTP first")}
+	}
+	messageID, _ := req.MessageId.Get()
+	restoreDB := req.RestoreDbDump.Or(false)
+
+	job := newBackupJob(userID, api.BackupChannelJobKindRestore, channelID)
+	a.backupJobs.add(job)
+	go a.runRestoreFromChannelJob(job, userID, jwtUser, channelID, messageID, restoreDB)
+	return &api.BackupRestoreFromChannelAccepted{JobID: job.id, Kind: job.kind, Status: job.status, Stage: job.stage, ChannelID: api.NewOptInt64(channelID), CreatedAt: api.NewOptDateTime(job.createdAt)}, nil
+}
+
+func (a *apiService) runRestoreFromChannelJob(job *backupJob, userID int64, jwtUser *types.JWTClaims, channelID int64, messageID int, restoreDB bool) {
+	logger := logging.Component("BACKUP").With(
+		zap.String("job_id", job.id),
+		zap.Int64("user_id", userID),
+		zap.Int64("channel_id", channelID),
+		zap.Int("message_id", messageID),
+		zap.Bool("restore_db_dump", restoreDB),
+	)
+	job.setStage("searching", 5, "Đang tìm bản sao lưu trên kênh…")
+	bg := context.Background()
+	userCtx := auth.WithUser(bg, userID, jwtUser.TgSession)
+
+	client, err := a.backupChannelClient(jwtUser.TgSession)
+	if err != nil {
+		job.fail(errorCodeOf(err, http.StatusBadGateway), err)
+		return
+	}
+	inputChannel, channelName, err := a.resolveBackupChannel(bg, client, channelID)
+	if err != nil {
+		job.fail(errorCodeOf(err, http.StatusBadGateway), err)
+		return
+	}
+	channelID = inputChannel.ChannelID
+	docs, err := a.findBackupMessages(bg, client, inputChannel, backupChannelScanLimit)
+	if err != nil {
+		job.fail(http.StatusBadGateway, err)
+		return
+	}
 	var chosen *backupChannelDocInfo
-	if msgID, ok := req.MessageId.Get(); ok && msgID > 0 {
+	if messageID > 0 {
 		for i := range docs {
-			if docs[i].MessageID == msgID {
+			if docs[i].MessageID == messageID {
 				chosen = &docs[i]
 				break
 			}
 		}
 		if chosen == nil {
-			return nil, &apiError{code: http.StatusNotFound, err: fmt.Errorf("backup message %d not found in channel", msgID)}
+			job.fail(http.StatusNotFound, fmt.Errorf("backup message %d not found in channel", messageID))
+			return
 		}
 	} else {
 		for i := range docs {
@@ -604,45 +913,52 @@ func (a *apiService) BackupRestoreFromChannel(ctx context.Context, req *api.Back
 			}
 		}
 		if chosen == nil {
-			return nil, &apiError{code: http.StatusNotFound, err: errors.New("no teldrive backup bundle found in channel history")}
+			job.fail(http.StatusNotFound, errors.New("no teldrive backup bundle found in channel history"))
+			return
 		}
 	}
-
-	if int64(chosen.Document.Size) > backupChannelMaxSize {
-		return nil, &apiError{code: http.StatusRequestEntityTooLarge, err: fmt.Errorf("backup file too large: %d bytes", chosen.Document.Size)}
+	if chosen.Document.Size > backupChannelMaxSize {
+		job.fail(http.StatusRequestEntityTooLarge, fmt.Errorf("backup file too large: %d bytes", chosen.Document.Size))
+		return
 	}
 
-	bundle, sha, cached := a.backupBundles.get(req.ChannelId, chosen.MessageID)
+	job.setStage("downloading", 20, fmt.Sprintf("Đang tải %s từ kênh…", chosen.FileName))
+	bundle, sha, cached := a.backupBundles.get(channelID, chosen.MessageID)
 	if !cached {
-		bundle, err = a.downloadBackupDocument(ctx, client, chosen.Document, logger)
+		bundle, err = a.downloadBackupDocument(bg, client, chosen.Document, logger)
 		if err != nil {
-			return nil, &apiError{code: http.StatusBadGateway, err: err}
+			job.fail(http.StatusBadGateway, err)
+			return
 		}
 		sha = backupBundleSHA256(bundle)
 	}
 	expected := extractCaptionSHA256(chosen.Caption)
 	if expected != "" && expected != sha {
-		return nil, &apiError{code: http.StatusBadRequest, err: fmt.Errorf("checksum mismatch: expected %s, got %s", expected, sha)}
+		job.fail(http.StatusBadRequest, fmt.Errorf("checksum mismatch: expected %s, got %s", expected, sha))
+		return
 	}
 
-	preview, err := a.BackupPreviewFromReader(ctx, bytes.NewReader(bundle))
+	job.setStage("restoring", 60, "Đang khôi phục dữ liệu…")
+	preview, err := a.BackupPreviewFromReader(userCtx, bytes.NewReader(bundle))
 	if err != nil {
-		return nil, err
+		job.fail(errorCodeOf(err, http.StatusBadRequest), err)
+		return
 	}
 	if !preview.Compatible {
-		return nil, &apiError{code: http.StatusBadRequest, err: fmt.Errorf("backup not compatible: %s", preview.Message)}
+		job.fail(http.StatusBadRequest, fmt.Errorf("backup not compatible: %s", preview.Message))
+		return
 	}
-
-	restoreDB := req.RestoreDbDump.Or(false)
 	if restoreDB && !preview.HasDBDump {
-		return nil, &apiError{code: http.StatusBadRequest, err: errors.New("backup does not contain postgres.dump")}
+		job.fail(http.StatusBadRequest, errors.New("backup does not contain postgres.dump"))
+		return
 	}
-	restoreCtx := context.WithValue(ctx, restoreDBDumpKey{}, restoreDB)
+	restoreCtx := context.WithValue(userCtx, restoreDBDumpKey{}, restoreDB)
 	report, err := a.BackupRestore(restoreCtx, bytes.NewReader(bundle))
 	if err != nil {
-		return nil, err
+		job.fail(errorCodeOf(err, http.StatusInternalServerError), err)
+		return
 	}
-
+	_ = channelName
 	apiPreview := toAPIBackupPreview(preview)
 	result := &api.BackupChannelRestoreResult{
 		Preview:   *apiPreview,
@@ -651,6 +967,6 @@ func (a *apiService) BackupRestoreFromChannel(ctx context.Context, req *api.Back
 		FileName:  api.NewOptString(chosen.FileName),
 		SHA256:    api.NewOptString(sha),
 	}
-	_ = channelName
-	return result, nil
+	job.finish(nil, result)
+	logger.Info("backup.channel_restore_done", zap.String("file_name", chosen.FileName))
 }
