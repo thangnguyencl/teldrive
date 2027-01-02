@@ -34,6 +34,10 @@ type apiService struct {
 	repo           *repositories.Repositories
 	jobs           jobClient
 	periodicJobs   periodicJobRegistry
+	// backupBundles caches backup bundles downloaded from Telegram channels
+	// between the "find latest / preview" step and the confirmed restore, so
+	// the file is not downloaded twice.
+	backupBundles *backupBundleCache
 }
 
 type periodicJobRegistry interface {
@@ -103,6 +107,7 @@ func NewApiService(repo *repositories.Repositories,
 		telegram:       telegram,
 		jobs:           jobs,
 		periodicJobs:   periodicJobs,
+		backupBundles:  newBackupBundleCache(),
 	}
 }
 

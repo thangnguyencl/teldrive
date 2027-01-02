@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -202,5 +203,60 @@ func TestParseBundleFullWithDBDump(t *testing.T) {
 	}
 	if len(p2.DBDump) != 0 || p2.Metadata.HasDBDump {
 		t.Fatalf("expected no db dump for base bundle")
+	}
+}
+
+func TestBackupChannelNamingAndCaption(t *testing.T) {
+	ts := time.Date(2027, 1, 2, 14, 5, 6, 0, time.UTC)
+	metaName := buildBackupFileName(ts, false)
+	if metaName != "teldrive-backup_20270102-140506_meta.tar.gz" {
+		t.Fatalf("unexpected meta filename %q", metaName)
+	}
+	pgName := buildBackupFileName(ts, true)
+	if pgName != "teldrive-backup_20270102-140506_pgdump.tar.gz" {
+		t.Fatalf("unexpected pgdump filename %q", pgName)
+	}
+	if !backupFileNamePattern.MatchString(metaName) || !backupFileNamePattern.MatchString(pgName) {
+		t.Fatalf("generated names must match pattern")
+	}
+	if backupFileNamePattern.MatchString("teldrive-backup_20270102-140506.tar.gz") {
+		t.Fatalf("old name without kind must not match")
+	}
+	if !isBackupFileName(metaName) || !isBackupFileName("dir/"+pgName) || isBackupFileName("other.tar.gz") {
+		t.Fatalf("isBackupFileName mismatch")
+	}
+
+	payload := []byte("hello backup")
+	sha := backupBundleSHA256(payload)
+	caption := buildBackupCaption(true, ts, int64(len(payload)), sha, "note")
+	if !strings.Contains(caption, "has_postgres_dump: true") || !strings.Contains(caption, "sha256: "+sha) ||
+		!strings.Contains(caption, "size_bytes: 12") || !strings.Contains(caption, "created: 2027-01-02T14:05:06Z") {
+		t.Fatalf("unexpected caption: %s", caption)
+	}
+	if got := extractCaptionSHA256(caption); got != sha {
+		t.Fatalf("extract sha: got %q want %q", got, sha)
+	}
+	if got := extractCaptionSHA256("no checksum here"); got != "" {
+		t.Fatalf("expected empty sha, got %q", got)
+	}
+}
+
+func TestBackupBundleCache(t *testing.T) {
+	c := newBackupBundleCache()
+	data := []byte("bundle")
+	c.put(10, 5, data, "sha1")
+	got, sha, ok := c.get(10, 5)
+	if !ok || string(got) != "bundle" || sha != "sha1" {
+		t.Fatalf("cache get mismatch ok=%v sha=%s", ok, sha)
+	}
+	if _, _, ok := c.get(10, 6); ok {
+		t.Fatalf("unexpected hit for other message")
+	}
+	// bounded to 3 entries
+	c.put(10, 6, data, "sha2")
+	c.put(10, 7, data, "sha3")
+	c.put(10, 8, data, "sha4")
+	if _, _, ok := c.get(10, 5); ok {
+		t.Fatalf("oldest entry should be evicted")
 	}
 }

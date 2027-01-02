@@ -2434,6 +2434,104 @@ paths:
         - AccessTokenCookieAuth: []
         - XApiKeyHeaderAuth: []
         - SessionHashAuth: []
+  /backup/channel/send:
+    post:
+      operationId: Backup_sendToChannel
+      summary: Send a backup bundle to a Telegram channel using the user's MTProto session
+      parameters: []
+      responses:
+        '200':
+          description: The backup was sent to Telegram.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupChannelSendResult'
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Backup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BackupChannelSendRequest'
+      security:
+        - BearerAuth: []
+        - AccessTokenCookieAuth: []
+        - XApiKeyHeaderAuth: []
+        - SessionHashAuth: []
+  /backup/channel/latest:
+    get:
+      operationId: Backup_findLatestOnChannel
+      summary: Find the latest backup bundle stored in a Telegram channel
+      parameters:
+        - name: channelId
+          in: query
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: The latest backup found on the channel.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupChannelLatest'
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Backup
+      security:
+        - BearerAuth: []
+        - AccessTokenCookieAuth: []
+        - XApiKeyHeaderAuth: []
+        - SessionHashAuth: []
+  /backup/channel/restore:
+    post:
+      operationId: Backup_restoreFromChannel
+      summary: Download the latest (or a specific) backup bundle from a Telegram channel and restore it
+      parameters: []
+      responses:
+        '200':
+          description: The restore result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupChannelRestoreResult'
+        default:
+          description: An unexpected error response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      tags:
+        - Backup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BackupChannelRestoreRequest'
+      security:
+        - BearerAuth: []
+        - AccessTokenCookieAuth: []
+        - XApiKeyHeaderAuth: []
+        - SessionHashAuth: []
   /backup/import:
     post:
       operationId: Backup_import
@@ -2863,6 +2961,114 @@ components:
           type: boolean
           default: false
           description: Also append a plain SQL pg_dump of the teldrive database as postgres.dump
+    BackupChannelSendRequest:
+      type: object
+      required:
+        - channelId
+      properties:
+        channelId:
+          type: integer
+          format: int64
+          description: Telegram channel id to send the backup bundle to
+        include_secrets:
+          type: boolean
+          default: false
+        include_db_dump:
+          type: boolean
+          default: false
+          description: Also include the full postgres.dump (sensitive) in the bundle
+        caption:
+          type: string
+          description: Optional extra caption text appended to the generated caption
+    BackupChannelSendResult:
+      type: object
+      required:
+        - channel_id
+        - message_id
+        - file_name
+        - size
+        - sha256
+        - caption
+      properties:
+        channel_id:
+          type: integer
+          format: int64
+        channel_name:
+          type: string
+        message_id:
+          type: integer
+        file_name:
+          type: string
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+        has_db_dump:
+          type: boolean
+        caption:
+          type: string
+    BackupChannelLatest:
+      type: object
+      required:
+        - found
+      properties:
+        found:
+          type: boolean
+        channel_id:
+          type: integer
+          format: int64
+        channel_name:
+          type: string
+        message_id:
+          type: integer
+        file_name:
+          type: string
+        file_size:
+          type: integer
+          format: int64
+        created_at:
+          type: string
+          format: date-time
+        has_db_dump:
+          type: boolean
+        sha256:
+          type: string
+        caption:
+          type: string
+        message:
+          type: string
+    BackupChannelRestoreRequest:
+      type: object
+      required:
+        - channelId
+      properties:
+        channelId:
+          type: integer
+          format: int64
+        messageId:
+          type: integer
+          description: Specific message id; when omitted the latest backup on the channel is used
+        restore_db_dump:
+          type: boolean
+          default: false
+          description: Replay postgres.dump into the current database (overwrites data) when present
+    BackupChannelRestoreResult:
+      type: object
+      required:
+        - preview
+        - report
+      properties:
+        preview:
+          $ref: '#/components/schemas/BackupPreview'
+        report:
+          $ref: '#/components/schemas/BackupImportReport'
+        message_id:
+          type: integer
+        file_name:
+          type: string
+        sha256:
+          type: string
     BackupImportReport:
       type: object
       required:
